@@ -1,0 +1,22 @@
+{
+  "name": "dgta-ai-service",
+  "private": true,
+  "engines": { "node": ">=26.15.0" },
+  "packageManager": "pnpm@11.28.5",
+  "scripts": {
+    "dev": "concurrently -n shared,api,web -c magenta,blue,green \"pnpm --filter @dgta/shared dev\" \"pnpm --filter @dgta/api dev\" \"pnpm --filter @dgta/web dev\"",
+    "build": "pnpm --filter @dgta/shared build && pnpm --filter @dgta/api build && pnpm --filter @dgta/web build",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm -r lint",
+    "test": "pnpm -r test",
+    "test:e2e": "pnpm --filter @dgta/web test:e2e"
+  },
+  "devDependencies": {
+    "concurrently": "10.1.0",
+    "typescript": "6.0.3",
+    "eslint": "10.17.0",
+    "@typescript-eslint/parser": "8.75.0",
+    "@typescript-eslint/eslint-plugin": "8.75.0",
+    "prettier": "3.10.2"
+  }
+}

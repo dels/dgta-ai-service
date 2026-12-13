@@ -1,0 +1,22 @@
+{
+  "name": "@dgta/web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run --passWithNoTests",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "typescript": "6.0.3",
+    "vite": "8.4.2",
+    "@vitejs/plugin-react": "6.3.1",
+    "vitest": "5.1.2",
+    "@playwright/test": "1.66.0"
+  }
+}

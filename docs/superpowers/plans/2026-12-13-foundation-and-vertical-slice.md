@@ -361,7 +361,6 @@ POSIX `sh`, executable, handles `--help`/`-h`, refuses to overwrite an existing 
 services:
   postgres:
     image: postgres:17-alpine   # verify 17 is still the current stable major at execution time
-    container_name: dgta-ai-service-postgres-dev
     environment:
       POSTGRES_USER: dgta
       POSTGRES_PASSWORD: dgta
@@ -378,7 +377,6 @@ services:
 
   mailpit:
     image: axllent/mailpit:v1.21   # verify current stable tag
-    container_name: dgta-ai-service-mailpit-dev
     ports:
       - "127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025"
       - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
@@ -387,7 +385,7 @@ volumes:
   dgta_ai_service_postgres_data:
 ```
 **Every port mapping is prefixed `127.0.0.1:`, deliberately — never leave a bare `host:container` mapping on this project.** Without the host-IP prefix, Docker publishes the port on all interfaces (`0.0.0.0`), not just localhost; on a machine where Docker's host networking is LAN-reachable (the default on native Linux Docker, and configurable on Docker Desktop), that would expose the dev Postgres (trivial `dgta`/`dgta` credentials) and Mailpit's inbox — which holds every member's magic-link login email — to other devices on the same network, directly contradicting `.env.example`'s own "local-only" framing of these ports. This applies to every compose file and every future port mapping in this plan (Plan 2/3 included), not just this one.
-This is the **development** compose file (per CLAUDE.md: `compose.yaml` + a `compose.override.yaml.example`, not `docker-compose.yml`). `DB_PORT` defaults to the uncommon `55432` rather than `5432` specifically to avoid colliding with a developer's own local Postgres, and both container names are namespaced with the project name to avoid collisions with other projects' dev containers — satisfies the "random port and container name" rule without actually randomizing on every run (a fixed-but-unusual, overridable port is more usable for repeated local dev than a different port each run; document this reading of the rule in `docs/decisions.md` in Plan 3).
+This is the **development** compose file (per CLAUDE.md: `compose.yaml` + a `compose.override.yaml.example`, not `docker-compose.yml`). `DB_PORT` defaults to the uncommon `55432` rather than `5432` specifically to avoid colliding with a developer's own local Postgres (overridable, since a different port every single run would be worse for repeated local dev than a fixed-but-unusual one). **Deliberately no `container_name:` on either service** — this repo does its own development in git worktrees (see `superpowers:using-git-worktrees`), and Compose derives its project name from the compose file's containing directory by default, which is different for every worktree; an explicit fixed `container_name` would collide the moment two worktrees both bring this stack up, exactly the collision CLAUDE.md's "random port and container name" rule exists to prevent. Letting Compose auto-name containers (`<project>-postgres-1` etc.) achieves that without needing true per-run randomization — confirm with `docker compose config` that the derived `name:` differs per checkout before relying on this. `bin/dev-up` already polls by service name (`docker compose ps --format ... postgres`), never by a hardcoded container name, so it isn't affected by this. Document this reading of the rule in `docs/decisions.md` in Plan 3.
 
 `compose.override.yaml.example`: a copyable example showing how to override, e.g., `DB_PORT` or add a pgAdmin service — copy to `compose.override.yaml` (gitignored) to customize.
 

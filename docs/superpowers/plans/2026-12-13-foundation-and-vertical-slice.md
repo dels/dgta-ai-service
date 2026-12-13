@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 >
-> **Do not commit after each step.** This repo's CLAUDE.md forbids creating git commits unless the human operator explicitly asks for one in that conversation. Skip every "Step N: Commit" pattern a sub-skill template might suggest; just move to the next step. A human will decide when and how to commit.
+> **Commit once per task, on this worktree branch only.** The user authorized branch commits by explicitly choosing the isolated-worktree + PR workflow for executing this plan; that does not authorize touching `main` or pushing anywhere — only the human merges, after the final whole-branch review. Each task's implementer commits its own work in the worktree before handing off to review. Skip any "Step N: Commit" pattern that asks for a commit per TDD red/green microcycle — one commit per task (or a small handful for a large task) is enough.
 >
 > **Full spec:** `init.md` at repo root (German). This plan implements spec sections 1–7, 10 (schema), 11 (budget/rate-limiting core), 14 (security baseline), 17 (config), plus the Phase 2/3 slices of section 20. Sections 8/9/12 (assistant admin UI, RAG, dashboards) are **Plan 2**. Sections 13/16/18/19 full depth (privacy UX, deploy docs, CI, full test matrix) are **Plan 3**. Do not implement Plan 2/3 scope early except where a Plan 1 task explicitly says to lay groundwork for it.
 
@@ -10,7 +10,7 @@
 
 **Architecture:** pnpm monorepo. `packages/shared` holds Zod schemas, shared TS types, and the SSE wire protocol + parser, imported by both apps. `apps/api` is a modular-monolith Express app (`src/modules/<domain>`), each module owning its routes, service functions, and Prisma access; cross-cutting concerns (config, logger, clock, errors, db) live in `src/lib`. `apps/web` is a Vite + React SPA that talks only to `apps/api`, never directly to OpenAI. All server-side state that must survive a restart or be shared across instances (sessions, rate-limit counters, budget reservations, background jobs) lives in PostgreSQL — nothing load-bearing sits in process memory, so the API can run as more than one instance later.
 
-**Tech Stack:** TypeScript 7.0.2 (strict), Node.js 26.15.0 LTS ("Lithium"), pnpm workspaces, Express 5.3.0, Prisma 7.10.1 + `@prisma/client` 7.10.1, PostgreSQL 17 (Docker image `postgres:17-alpine` — verify this is still a maintained tag at execution time and pin whatever current major is current-stable, keeping the `-alpine` minor float), Zod 4.6.7, Pino 10.4.0 / pino-http 11.0.0, Helmet 9.0.0, `express-rate-limit` 8.7.6 (used only for the pre-auth magic-link request endpoint; all budget/message-count limiting elsewhere is the custom DB-backed logic in Task 11), official `openai` SDK 7.74.0, `openid-client` 6.9.1, `oidc-provider` 9.16.1 (test-only, in-process mock IdP), React 19.3.1, `react-dom` 19.3.1, `react-router` 8.5.4, Vite 8.4.2 + `@vitejs/plugin-react` 6.3.1, Tailwind CSS 4.3.5 + `@tailwindcss/vite` 4.3.5, shadcn CLI 4.24.1 (component generator, not a runtime dependency — generated components are vendored into the repo), `lucide-react` 1.91.0, `@tanstack/react-query` 5.108.7, `react-hook-form` 7.93.0 + `@hookform/resolvers` 7.0.16, `react-markdown` 10.1.0 + `remark-gfm` 4.0.1 + `rehype-sanitize` 6.0.0, Vitest 5.1.2, Supertest 7.3.2, `@playwright/test` 1.66.0, ESLint 10.17.0 + `@typescript-eslint` 8.75.0, Prettier 3.10.2, `tsx` 4.23.16 (dev-time TS execution for the seed script), `concurrently` 10.1.0 (root `dev` script only).
+**Tech Stack:** TypeScript 6.0.3 (strict) — **not 7.0.2**; Task 1 found and empirically confirmed that no stable `@typescript-eslint` release supports TS 7 yet (it throws at `require()` time), so every package pins `typescript` to `6.0.3`, the highest stable version within `@typescript-eslint@8.75.0`'s declared peer range (`>=4.8.4 <6.1.0`) — re-check this pairing if a later task updates `@typescript-eslint`. Node.js 26.15.0 LTS ("Lithium"), pnpm workspaces, Express 5.3.0, Prisma 7.10.1 + `@prisma/client` 7.10.1, PostgreSQL 17 (Docker image `postgres:17-alpine` — verify this is still a maintained tag at execution time and pin whatever current major is current-stable, keeping the `-alpine` minor float), Zod 4.6.7, Pino 10.4.0 / pino-http 11.0.0, Helmet 9.0.0, official `openai` SDK 7.74.0, `openid-client` 6.9.1, `oidc-provider` 9.16.1 (test-only, in-process mock IdP), React 19.3.1, `react-dom` 19.3.1, `react-router` 8.5.4, Vite 8.4.2 + `@vitejs/plugin-react` 6.3.1, Tailwind CSS 4.3.5 + `@tailwindcss/vite` 4.3.5, shadcn CLI 4.24.1 (component generator, not a runtime dependency — generated components are vendored into the repo), `lucide-react` 1.91.0, `@tanstack/react-query` 5.108.7, `react-hook-form` 7.93.0 + `@hookform/resolvers` 7.0.16, `react-markdown` 10.1.0 + `remark-gfm` 4.0.1 + `rehype-sanitize` 6.0.0, Vitest 5.1.2, Supertest 7.3.2, `@playwright/test` 1.66.0, ESLint 10.17.0 + `@typescript-eslint` 8.75.0, Prettier 3.10.2, `tsx` 4.23.15 (dev-time TS execution for `apps/api`'s dev server and the seed script — Task 1 confirmed Node 26's native `--experimental-strip-types` can't resolve this codebase's NodeNext-style `./x.js`→`.ts` import specifiers and rejects constructor parameter properties, so `tsx` is the real mechanism, not a fallback; pinned one patch behind the nominal `4.23.16` solely because pnpm's `minimumReleaseAge` supply-chain gate rejected that one-day-old release — bump it once it ages past the gate if preferred), `concurrently` 10.1.0 (root `dev` script only).
 
 All versions above were looked up live on 2026-12-13 via `npm view <pkg> version` / `nodejs.org/dist/index.json` — do not substitute versions from training data. `prisma`'s own `latest` npm dist-tag currently points at an `8.0.0-rc` pre-release; deliberately pin `7.10.1` (the `prev` tag) for both `prisma` and `@prisma/client` instead — a release candidate has no place in a budget-critical production app. If, by the time this plan is executed, meaningfully newer *stable* versions exist, re-run the lookups and use those instead; re-verify this specific Prisma rc-vs-stable situation first since it may have resolved.
 
@@ -196,7 +196,7 @@ packages:
   },
   "devDependencies": {
     "concurrently": "10.1.0",
-    "typescript": "7.0.2",
+    "typescript": "6.0.3",
     "eslint": "10.17.0",
     "@typescript-eslint/parser": "8.75.0",
     "@typescript-eslint/eslint-plugin": "8.75.0",
@@ -249,15 +249,17 @@ Check `eslint.config.js` syntax against the ESLint 10 docs (flat config has been
 
 - [ ] **Step 4: `packages/shared` skeleton**
 
-`packages/shared/package.json`:
+`packages/shared/package.json` — **`main`/`types` point at built `dist` output, never at raw `.ts` source.** This matters: `apps/api`'s production build (`tsc` + `node dist/server.js`) resolves `@dgta/shared` through Node's real module resolution, which cannot execute a `.ts` file — only `apps/api`'s own dev-time TS runner (`tsx`/native strip-types, from Task 1 Step 5) can. If `main` pointed at `./src/index.ts`, `pnpm -r build` would type-check fine (TS project references/`paths` can resolve source directly) but `node dist/server.js` would then crash trying to `require`/`import` a `.ts` file at runtime. So: `packages/shared` is a real buildable library.
 ```json
 {
   "name": "@dgta/shared",
   "version": "0.0.0",
   "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -w -p tsconfig.json",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run"
@@ -266,17 +268,20 @@ Check `eslint.config.js` syntax against the ESLint 10 docs (flat config has been
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "typescript": "7.0.2",
+    "typescript": "6.0.3",
     "vitest": "5.1.2"
   }
 }
 ```
-`packages/shared/tsconfig.json` extends `../../tsconfig.base.json`, `rootDir: "src"`, `outDir: "dist"`.
+`packages/shared/tsconfig.json` extends `../../tsconfig.base.json`, `rootDir: "src"`, `outDir: "dist"`, `declaration: true` (already in the base config).
 `packages/shared/src/index.ts`: `export const SHARED_PACKAGE_NAME = '@dgta/shared';` (real content arrives in Task 5; this makes the package importable now).
+Root `package.json`'s `dev` script (Step 2, below) needs a third `concurrently` entry running `pnpm --filter @dgta/shared dev` (its `tsc -w` watch build) alongside the api/web dev servers, so edits to shared code during development get picked up without a manual rebuild — add it now while writing that script.
+Root `package.json`'s `build` script (`pnpm -r build`) relies on pnpm's recursive command respecting the workspace dependency graph (building `@dgta/shared` before `@dgta/api`/`@dgta/web`, which depend on it) — confirm this is still pnpm's default recursive-build ordering behavior for the installed pnpm version before relying on it; if it isn't, make the dependency explicit (e.g. a `"build": "pnpm --filter @dgta/shared build && pnpm --filter @dgta/api build && pnpm --filter @dgta/web build"` in the root script, or a `pnpm -r --workspace-concurrency=1` topological run).
+**Resolved (confirmed during Task 1, not speculative anymore):** `typescript@7.0.2` exposes almost no JS API (the new native/Go compiler) and `@typescript-eslint/eslint-plugin@8.75.0` throws at `require()` time against it — no stable `@typescript-eslint` release supports TS 7 yet. `typescript` is pinned to `6.0.3` (the highest stable release within `@typescript-eslint@8.75.0`'s declared peer range `>=4.8.4 <6.1.0`) in every package.json in this monorepo, confirmed via a floating-promise ESLint canary in each package that type-aware linting still genuinely fires (not silently falls back to non-type-aware checking). If a later task bumps `@typescript-eslint`, re-check this pairing before assuming it still holds.
 
 - [ ] **Step 5: `apps/api` and `apps/web` skeleton `package.json`/`tsconfig.json`**
 
-`apps/api/package.json` scripts: `"dev": "node --env-file=.env --experimental-strip-types --watch src/server.ts"` (verify Node 26's exact flag names for native TS execution and watch mode against the Node 26 docs — this changed across Node 22→24→26; if native TS stripping isn't suitable for this codebase's syntax, fall back to `tsx watch src/server.ts` and add `tsx` as a devDependency instead), `"build": "tsc -p tsconfig.json"`, `"start": "node dist/server.js"`, `"typecheck": "tsc --noEmit"`, `"lint": "eslint ."`, `"test": "vitest run"`.
+`apps/api/package.json` scripts: `"dev": "tsx watch --env-file=.env src/server.ts"` — **confirmed in Task 1**, not just a fallback guess: Node 26's native `--experimental-strip-types` can't rewrite this codebase's NodeNext-style `./x.js` import specifiers to resolve sibling `.ts` files, and rejects constructor parameter properties outright, so `tsx` (added as a devDependency, pinned per the Tech Stack note above) is the real mechanism. `"build": "tsc -p tsconfig.json"`, `"start": "node --env-file=.env dist/server.js"`, `"typecheck": "tsc --noEmit"`, `"lint": "eslint ."`, `"test": "vitest run"`.
 `apps/web/package.json` scripts: `"dev": "vite"`, `"build": "tsc -b && vite build"`, `"typecheck": "tsc --noEmit"`, `"lint": "eslint ."`, `"test": "vitest run"`, `"test:e2e": "playwright test"`.
 
 - [ ] **Step 6: Verify the empty workspace builds**
@@ -708,8 +713,8 @@ model Generation {
   id                   String           @id @default(uuid())
   userId               String
   user                 User             @relation(fields: [userId], references: [id])
-  conversationId       String
-  conversation         Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  conversationId       String?
+  conversation         Conversation?    @relation(fields: [conversationId], references: [id], onDelete: SetNull)
   assistantVersionId   String
   assistantVersion     AssistantVersion @relation(fields: [assistantVersionId], references: [id])
   idempotencyKey       String
@@ -730,6 +735,12 @@ model Generation {
   usageRecord          UsageRecord?
   usageReservation     UsageReservation?
 
+  // conversationId is nullable only so a Plan-3 retention purge can delete a Conversation's content
+  // while keeping this row (and its linked UsageRecord) as a permanent financial/audit record — see
+  // the onDelete: SetNull above. It is always set at creation time; idempotency replay only matters
+  // while the conversation still exists, so Postgres treating NULL conversationId values as distinct
+  // in this unique constraint is harmless (a purged conversation's generations can never collide here
+  // again, because nothing can create a new Generation against a conversationId that no longer exists).
   @@unique([conversationId, idempotencyKey])
 }
 
@@ -892,6 +903,14 @@ CREATE UNIQUE INDEX "generation_one_active_per_conversation"
   ON "Generation" ("conversationId")
   WHERE "status" IN ('RESERVED', 'RUNNING');
 
+-- Only one GLOBAL usage budget row may ever exist. Postgres unique indexes treat NULL "userId"
+-- values as distinct from each other, so the ordinary @@unique([scope, userId]) constraint alone
+-- would silently allow a second GLOBAL row (userId IS NULL) — which would corrupt Task 11's budget
+-- sums, since reserveBudget expects to lock exactly one GLOBAL row.
+CREATE UNIQUE INDEX "usage_budget_one_global"
+  ON "UsageBudget" ("scope")
+  WHERE "userId" IS NULL;
+
 -- Money and token columns are never negative.
 ALTER TABLE "Generation" ADD CONSTRAINT "generation_reserved_amount_nonneg" CHECK ("reservedAmountMicros" >= 0);
 ALTER TABLE "UsageBudget" ADD CONSTRAINT "usage_budget_limit_nonneg" CHECK ("monthlyLimitMicros" >= 0);
@@ -948,14 +967,21 @@ describe('seed', () => {
     expect(budget?.monthlyLimitMicros).toBe(250_000_000n);
   });
 
-  it('is idempotent: running twice does not duplicate the assistant', async () => {
+  it('is idempotent: running twice does not duplicate the assistant or the GLOBAL budget', async () => {
     await runSeed(prisma, { adminEmail: 'admin@dgta.example' });
     const assistants = await prisma.assistant.count();
     expect(assistants).toBe(1);
+    const globalBudgets = await prisma.usageBudget.count({ where: { scope: 'GLOBAL' } });
+    expect(globalBudgets).toBe(1);
   });
 });
 ```
-This test needs a real Postgres (use a dedicated test database — add a `DATABASE_URL_TEST` convention or point `vitest.config.ts` at a `.env.test`; document whichever you choose in `apps/api/README.md` snippet or the main README later).
+This test needs a real Postgres, and it establishes the test-database convention every later DB-touching task in this plan reuses — get it right here:
+
+- Add `DATABASE_URL_TEST` to `.env.example` (Task 2's file — go back and add it now), pointing at a **separate database** on the same dev Postgres instance: `postgresql://dgta:dgta@localhost:55432/dgta_ai_service_test`. Never run tests against the same database `DATABASE_URL` points at.
+- Add `apps/api/src/test/testPrisma.ts`: `export function getTestPrisma(): PrismaClient` (a lazily-constructed singleton built from `DATABASE_URL_TEST`, not `DATABASE_URL`) and `export async function resetTestDb(): Promise<void>` — truncates every application table in one statement: `` await getTestPrisma().$executeRawUnsafe('TRUNCATE TABLE "Message","Generation","UsageRecord","UsageReservation","Conversation","AssistantVersion","Assistant","KnowledgeDocumentVersion","KnowledgeDocument","KnowledgeBase","MagicLinkToken","Session","Membership","User","UsageBudget","ModelPrice","AuditLog","AppSettings","BackgroundJob" CASCADE') `` (adjust the exact table list if the schema above changes before this runs; list every model, order doesn't matter with `CASCADE`). This is deliberately a full wipe, not scoped deletes — simpler and fast enough at this data volume — **provided** the isolation rule below is followed.
+- Isolation rule (this matters — Vitest runs test files in parallel by default, and two files both calling `resetTestDb()` against the same database will stomp each other and produce intermittent, hard-to-explain failures): in `apps/api/vitest.config.ts`, disable cross-file parallelism for this package. Check Vitest 5.1.2's current config option for this (it has moved between `threads`/`fileParallelism`/`poolOptions` across majors — confirm the current one rather than assuming) and set it so all `apps/api` test files run sequentially in one worker. `packages/shared` and `apps/web` have no DB tests and don't need this.
+- Add this `DATABASE_URL_TEST` database to whatever creates `DATABASE_URL`'s database — either a second `POSTGRES_DB`-equivalent init step for the `postgres` compose service, or a one-line addition to `bin/dev-up` that runs `createdb` (via `docker compose exec postgres createdb -U dgta dgta_ai_service_test`) if it doesn't already exist, then applies the same Prisma migrations to it. Document whichever you choose in a short comment in `bin/dev-up`.
 
 - [ ] **Step 6: Run test, verify it fails** (module doesn't exist yet) — `pnpm --filter @dgta/api test -- seed.test.ts`.
 
@@ -1228,7 +1254,9 @@ describe('SseStreamParser', () => {
 
 - [ ] **Step 10: Update `packages/shared/src/index.ts`** to re-export everything from `sse/events.ts`, `sse/parser.ts`, and all four schema files.
 
-- [ ] **Step 11: Full task verification** — `pnpm --filter @dgta/shared test && pnpm --filter @dgta/shared typecheck && pnpm --filter @dgta/shared lint`, all green.
+- [ ] **Step 11: Wire `@dgta/shared` as a workspace dependency of both apps.** Add `"@dgta/shared": "workspace:*"` to the `dependencies` of both `apps/api/package.json` and `apps/web/package.json` (every later task in both apps imports from it). Run `pnpm install` to link it, then `pnpm --filter @dgta/shared build` once so the `dist` output Task 1's fixed `main`/`types` fields point at actually exists — do this before any later task tries to import `@dgta/shared` from `apps/api` or `apps/web`.
+
+- [ ] **Step 12: Full task verification** — `pnpm --filter @dgta/shared test && pnpm --filter @dgta/shared typecheck && pnpm --filter @dgta/shared lint`, all green.
 
 ---
 
@@ -1512,7 +1540,7 @@ describe('POST /api/auth/logout', () => {
     // Exercise the full request-link → verify → cookie-based /me → logout → /me-401 cycle.
     // Use Mailpit's HTTP API is NOT needed here since this is an API-level test with an injected Mailer;
     // instead, build the app with a real MagicLinkStrategy wired to a fake Mailer captured in-test,
-    // extract the token the same way the magicLinkStrategy tests do, hit GET /api/auth/verify?token=...,
+    // extract the token the same way the magicLinkStrategy tests do, POST /api/auth/verify { token },
     // assert a Set-Cookie header is present, then send that cookie to /api/auth/me (expect 200 with the
     // right email) and finally POST /api/auth/logout followed by /api/auth/me again (expect 401).
   });
@@ -1523,8 +1551,8 @@ The last test's body is intentionally left as a precise instruction rather than 
 - [ ] **Step 12: Run, verify fail.**
 
 - [ ] **Step 13: Implement `apps/api/src/modules/auth/routes.ts`, `middleware/session.ts`, `middleware/requireAuth.ts`, `middleware/requireRole.ts`, and wire into `app.ts`.**
-  - `POST /api/auth/magic-link`: Zod-validate body with `RequestMagicLinkSchema` (400 on failure), apply `express-rate-limit` keyed by normalized email **and** by IP (two separate limiters, either tripping returns 429) — 5 requests per 15 minutes per email is a reasonable starting constant (same future-admin-config comment pattern), call `magicLinkStrategy.requestLink(email)`, always respond `202 { }` immediately after (don't await a slow mail send inline if that becomes a latency issue — fine to await it for Plan 1's scale).
-  - `GET /api/auth/verify?token=...`: calls `magicLinkStrategy.verify(token)`; on `null`, redirect to the SPA with an error query param (`${appUrl}/login?error=invalid_token`); on success, call `sessionService.create(userId, { userAgent, ip })`, set the session cookie (`httpOnly: true`, `sameSite: 'lax'`, `secure: env.nodeEnv === 'production'`, `path: '/'`, `maxAge` matching the session TTL) and a **non-httpOnly** CSRF cookie carrying `issueCsrfToken(csrfSecret)` (the client reads this to echo back as an `X-CSRF-Token` header on mutating requests — the secret itself never leaves the httpOnly session cookie's server-side record), then redirect to `appUrl` (the SPA home).
+  - `POST /api/auth/magic-link`: Zod-validate body with `RequestMagicLinkSchema` (400 on failure). Rate-limit keyed by normalized email **and** by IP, **DB-backed, not `express-rate-limit`'s default in-memory store** — an in-memory limiter is exactly the kind of process-local load-bearing state the Global Constraints forbid, since it silently resets on every restart/deploy and doesn't share state across more than one API instance. Implement with the existing `AuditLog` table rather than adding a new one: on every call to this route (regardless of whether `requestLink` ends up sending an email), write one `AuditLog` row — `action: 'auth.magic_link_requested'`, `targetType: 'email_hash'`, `targetId: hashToken(normalizedEmail)` (reuse Task 6's `hashToken` — never store the raw email as `targetId`), `metadata: { ipHash: hashToken(req.ip) }` — **before** checking the limit, so the attempt itself is always counted even if it's the one that trips the limit. Then, in the same request: count `AuditLog` rows with that `action`+`targetType`+`targetId` and `createdAt` within the configured window (uses the existing `@@index([targetType, targetId])` — efficient) for the email-based check, and count rows with that `action` and `metadata` matching the same `ipHash` (Prisma's JSON `path`/`equals` filter on `metadata`; this one has no supporting index — acceptable at this app's scale of ~2,000 members, revisit only if it becomes a measured bottleneck) for the IP-based check. 5 requests per 15 minutes is a reasonable starting constant for both (same future-admin-config comment pattern), computed via the injected `Clock`. If either count is already at/over the limit, respond 429 and do not call `requestLink`. Otherwise call `magicLinkStrategy.requestLink(email)`, always respond `202 { }` immediately after (don't await a slow mail send inline if that becomes a latency issue — fine to await it for Plan 1's scale).
+  - `POST /api/auth/verify` (body: `{ token: string }`, **not** a `GET` — the email link points at an SPA page, not this endpoint directly, specifically so a corporate mail scanner's link-prefetching can't burn the one-time token before the member clicks it): calls `magicLinkStrategy.verify(token)`; on `null`, responds 401 `ProblemDetailsError`; on success, calls `sessionService.create(userId, { userAgent, ip })`, sets the session cookie (`httpOnly: true`, `sameSite: 'lax'`, `secure: env.nodeEnv === 'production'`, `path: '/'`, `maxAge` matching the session TTL) and a **non-httpOnly** CSRF cookie carrying `issueCsrfToken(csrfSecret)` (the client reads this to echo back as an `X-CSRF-Token` header on mutating requests — the secret itself never leaves the httpOnly session cookie's server-side record), and responds 200 with the `MeResponseSchema` body. The magic-link email itself (built in `magicLinkStrategy.ts`) still links to `${appUrl}/auth/verify?token=${rawToken}` — that URL is the **SPA's** verify page (built in Task 13), which reads `token` from the query string and calls this endpoint itself; it is deliberately not auto-submitted on page load (see Task 13) for the same prefetch-safety reason.
   - `middleware/session.ts`: reads the session cookie, calls `sessionService.verify`, attaches `req.user = { id, role }` (fetch role via a `User` lookup or store role redundantly on the session row — simplest: look up the `User` by `userId` each request and also check `status === 'ACTIVE'`, rejecting with cleared cookie if the user was disabled since the session was issued) or leaves `req.user` undefined; always runs (doesn't 401 by itself).
   - `requireAuth.ts`: 401 `ProblemDetailsError` if `req.user` is undefined.
   - `requireRole.ts`: `requireRole('ADMIN')` factory; 403 if `req.user.role` doesn't match.
@@ -1843,7 +1871,7 @@ describe('OpenAIProvider', () => {
 
 **Interfaces:**
 - Produces:
-  - `async function reserveBudget(prisma: PrismaClient, clock: Clock, params: { userId: string; conversationId: string; idempotencyKey: string; assistantVersionId: string; provider: string; model: string; estimatedMaxCostMicros: bigint }): Promise<{ generationId: string } | { rejected: true; reason: 'member_budget_exceeded' | 'global_budget_exceeded' | 'concurrent_generation' }>` — single Prisma `$transaction`: locks the relevant `UsageBudget` row(s) (`SELECT ... FOR UPDATE` via `$queryRaw`, since Prisma's high-level API can't express row locking), sums `OPEN` `UsageReservation.reservedAmountMicros` plus the current month's `UsageRecord.costMicros` for both `GLOBAL` and the member's own scope, rejects if adding `estimatedMaxCostMicros` would exceed either limit, otherwise inserts a `Generation` (`status: RESERVED`) and a matching `UsageReservation` (`status: OPEN`) in the same transaction. Returns `{ rejected: true, reason: 'concurrent_generation' }` when the insert hits the partial-unique-index violation from Task 3 (catch the specific Postgres unique-violation error code `23505` on that constraint name and translate it, rather than treating it as a generic failure).
+  - `async function reserveBudget(prisma: PrismaClient, clock: Clock, params: { userId: string; conversationId: string; idempotencyKey: string; assistantVersionId: string; provider: string; model: string; estimatedMaxCostMicros: bigint; maxConcurrentGenerationsPerMember: number }): Promise<{ generationId: string } | { rejected: true; reason: 'member_budget_exceeded' | 'global_budget_exceeded' | 'concurrent_generation' | 'member_concurrency_limit' }>` — single Prisma `$transaction`: locks the relevant `UsageBudget` row(s) (`SELECT ... FOR UPDATE` via `$queryRaw`, since Prisma's high-level API can't express row locking), sums `OPEN` `UsageReservation.reservedAmountMicros` plus the current month's `UsageRecord.costMicros` for both `GLOBAL` and the member's own scope, rejects if adding `estimatedMaxCostMicros` would exceed either limit. **Also**, still inside the same transaction (which is already serialized per-user by the member `UsageBudget` row lock acquired above — real concurrent calls for the same user queue on that lock, so this count is race-free without a separate lock), counts the member's own `Generation` rows with `status IN ('RESERVED', 'RUNNING')` and rejects with `{ rejected: true, reason: 'member_concurrency_limit' }` if that count is already `>= maxConcurrentGenerationsPerMember` (spec default: 1 — this is the "1 gleichzeitige Generierung pro Mitglied" limit, which is per-*member* across all of that member's conversations, distinct from the per-*conversation* guard below). Otherwise inserts a `Generation` (`status: RESERVED`) and a matching `UsageReservation` (`status: OPEN`) in the same transaction. Returns `{ rejected: true, reason: 'concurrent_generation' }` when the insert hits the partial-unique-index violation from Task 3 (catch the specific Postgres unique-violation error code `23505` on that constraint name and translate it, rather than treating it as a generic failure) — this is the narrower, always-on "one active generation per *conversation*" guard, which exists even when `maxConcurrentGenerationsPerMember` is configured above 1.
   - `async function settleGeneration(prisma: PrismaClient, clock: Clock, params: { generationId: string; status: 'COMPLETED' | 'CANCELLED' | 'FAILED'; actualInputTokens?: number; actualCachedInputTokens?: number; actualOutputTokens?: number; providerRequestId?: string }): Promise<void>` — single transaction: looks up current `ModelPrice` row valid for `(provider, model)` at `clock.now()`, computes the real cost from actual tokens (treat missing/unknown actual usage — e.g. the provider connection died before a usage event arrived — as costing the full `reservedAmountMicros`, per spec: "Behandle ... unbekannte Provider-Verbräuche konservativ"), updates the `Generation` row, creates a `UsageRecord` (skipped for `CANCELLED`/`FAILED` with zero actual usage — still create one if there's a conservative nonzero estimate being charged), and marks the `UsageReservation` `RELEASED`.
   - `async function checkRateLimit(prisma: PrismaClient, clock: Clock, params: { userId: string; perMinuteLimit: number; perDayLimit: number; perMonthLimit: number }): Promise<{ allowed: true } | { allowed: false; retryAfterSeconds?: number }>` — counts the user's `Generation` rows with `createdAt` in the last minute/day/month (UTC calendar day/month boundaries, computed from `clock.now()`), rejecting on whichever window is first exceeded.
 - Consumes: `UsageBudget`/`UsageReservation`/`UsageRecord`/`Generation`/`ModelPrice` (Task 3), `Clock` (Task 4).
@@ -1867,12 +1895,27 @@ describe('reserveBudget', () => {
   });
 
   it('a previously CANCELLED generation in the same conversation does not block a new reservation', async () => { /* seed a Generation with status CANCELLED for the conversation; assert a fresh reserveBudget call for that same conversation succeeds (proves the partial index's WHERE clause is scoped correctly to RESERVED/RUNNING only) */ });
+
+  it('rejects with reason "member_concurrency_limit" when the member already has maxConcurrentGenerationsPerMember open generations in a DIFFERENT conversation', async () => {
+    // Create two conversations for the same user. Call reserveBudget for conversation A with
+    // maxConcurrentGenerationsPerMember: 1 — succeeds. Call reserveBudget again for conversation B
+    // (different conversationId, so the per-conversation partial index does not fire) with the same
+    // maxConcurrentGenerationsPerMember: 1 — assert { rejected: true, reason: 'member_concurrency_limit' }.
+    // This is the case the per-conversation unique index alone cannot catch.
+  });
+
+  it('two concurrent reservations for the SAME member in two DIFFERENT conversations: exactly one succeeds when maxConcurrentGenerationsPerMember is 1', async () => {
+    // Promise.all two reserveBudget calls for the same userId but different conversationId/idempotencyKey,
+    // both with maxConcurrentGenerationsPerMember: 1. Assert exactly one succeeds and the other gets
+    // reason 'member_concurrency_limit' — this is the real concurrency test for the new check; the single-
+    // conversation concurrency test above only proves the unrelated partial-index guard.
+  });
 });
 ```
 
 - [ ] **Step 2: Run, verify fail.**
 
-- [ ] **Step 3: Implement `reserveBudget`.** Use `prisma.$transaction(async (tx) => { ... })`; within it, `await tx.$queryRaw\`SELECT * FROM "UsageBudget" WHERE scope = 'GLOBAL' FOR UPDATE\`` and the equivalent member-scoped row (create a zero-row MEMBER `UsageBudget` lazily with a documented sane default if a member somehow has none — or decide an absent member-level row means "no override, global limit is the only check", whichever is simpler; pick the latter, it's simpler and equally correct, and note it as the deliberate reading of "member budget" in Plan 1). Sum via `tx.usageReservation.aggregate` and `tx.usageRecord.aggregate` scoped by period/user.
+- [ ] **Step 3: Implement `reserveBudget`.** Use `prisma.$transaction(async (tx) => { ... })`; within it, as the very first statement, `await tx.$queryRaw\`SELECT * FROM "UsageBudget" WHERE scope = 'GLOBAL' FOR UPDATE\``. Because every single reservation attempt in the whole system takes this same row lock first, this one `FOR UPDATE` fully serializes *all* `reserveBudget` calls — not just ones for the same member — which is what makes both the member-budget sum and the member-concurrency count below race-free without any additional per-user lock (reservation transactions are brief, so serializing all of them through one row is an acceptable, much simpler trade-off than per-user locking at this scale — ~2,000 members with occasional messages, not a high-throughput system). Then separately look up the member-scoped `UsageBudget` row if one exists (no `FOR UPDATE` needed on it — the global lock already serializes everything) — an absent member-level row means "no override, the global limit is the only check" (the simpler, equally-correct reading of "member budget" for Plan 1; document this choice). Sum via `tx.usageReservation.aggregate` and `tx.usageRecord.aggregate` scoped by period/user, and count open `Generation` rows via `tx.generation.count` for the member-concurrency check.
 
 - [ ] **Step 4: Run, verify pass — this test file is the one most likely to reveal a transaction-isolation bug; if the concurrency test flakes, do not loosen the assertion — fix the locking.**
 
@@ -1992,7 +2035,7 @@ describe('disconnect handling', () => {
   1. Zod-validate body; `getConversationForUser` (404 if not owned).
   2. Check for an existing `Generation` with the same `(conversationId, idempotencyKey)` first (outside any reservation attempt) — if found and `status === 'COMPLETED'`, stream back the stored result immediately without touching the AI provider at all (replay path); if found with any other status, treat as "already in flight" and respond the same as the concurrency-rejection path below.
   3. `checkRateLimit`; 429 on failure.
-  4. `reserveBudget` with a conservatively-estimated `estimatedMaxCostMicros` (derive from `assistantVersion.maxOutputTokens` and the current `ModelPrice` row's output price, plus the actual input length's estimated tokens — a simple `content.length / 4` heuristic is acceptable and should be commented as such); on `{ rejected: true, reason: 'concurrent_generation' }` → 409; on `member_budget_exceeded`/`global_budget_exceeded` → 402.
+  4. `reserveBudget` with a conservatively-estimated `estimatedMaxCostMicros` (derive from `assistantVersion.maxOutputTokens` and the current `ModelPrice` row's output price, plus the actual input length's estimated tokens — a simple `content.length / 4` heuristic is acceptable and should be commented as such) and `maxConcurrentGenerationsPerMember` (hardcode the spec's default of `1` as a named constant, same future-admin-config comment pattern as the session/token TTLs); on `{ rejected: true, reason: 'concurrent_generation' | 'member_concurrency_limit' }` → 409; on `member_budget_exceeded`/`global_budget_exceeded` → 402.
   5. Set SSE response headers (`Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`, `Connection: keep-alive`, `X-Accel-Buffering: no`), `res.flushHeaders()`.
   6. Write `message.started`, then iterate `aiProvider.streamResponse(...)` with an `AbortController` the cancel-endpoint and the request's own `'close'` handling can both trigger; on each `delta` write an SSE frame (check `res.write()`'s boolean return value and `await` a `'drain'` listener if `false` before continuing — don't just fire-and-forget writes); on `citation` write that event; periodically (e.g. every 15s via `setInterval`, cleared on completion/abort) write a `: ping\n\n` heartbeat comment line.
   7. On the provider's `completed` event: `settleGeneration`, persist the `Message` (unless `isTemporary`), write `message.completed` + a final `usage.updated`, end the response.
@@ -2012,7 +2055,7 @@ describe('disconnect handling', () => {
 - Create: `apps/web/vite.config.ts`, `apps/web/index.html`, `apps/web/src/main.tsx`, `apps/web/src/App.tsx`
 - Create: `apps/web/src/lib/api.ts`, `apps/web/src/lib/sse.ts`
 - Create: `apps/web/src/hooks/useStreamingMessage.ts`
-- Create: `apps/web/src/pages/LoginPage.tsx`, `apps/web/src/pages/AssistantPage.tsx`
+- Create: `apps/web/src/pages/LoginPage.tsx`, `apps/web/src/pages/VerifyPage.tsx`, `apps/web/src/pages/AssistantPage.tsx`
 - Create: `apps/web/src/features/chat/ChatLayout.tsx`, `ConversationSidebar.tsx`, `MessageList.tsx`, `MessageComposer.tsx`
 - Create: `apps/web/src/components/ui/*` (shadcn-generated: button, input, textarea, scroll-area, dialog, dropdown-menu, avatar, skeleton, toast/sonner — generate via the shadcn CLI, don't hand-write)
 - Test: `apps/web/src/lib/sse.test.ts`, `apps/web/src/hooks/useStreamingMessage.test.tsx`
@@ -2024,6 +2067,8 @@ describe('disconnect handling', () => {
 - [ ] **Step 1: Vite + Tailwind + shadcn scaffold**
 
 `apps/web/vite.config.ts`: `@vitejs/plugin-react` + `@tailwindcss/vite` plugins; `server.proxy` forwarding `/api` to `http://localhost:3000` (matches the advisor-recommended same-origin-in-dev pattern — keeps CORS/CSRF cookie behavior identical between dev and prod). Confirm Tailwind 4's actual Vite integration steps against its current docs (v4 dropped the `tailwind.config.js` + PostCSS requirement in favor of the Vite plugin + CSS `@import "tailwindcss"` — verify this is still accurate before scaffolding). Run `pnpm dlx shadcn@4.24.1 init` and `pnpm dlx shadcn@4.24.1 add button input textarea scroll-area dialog dropdown-menu avatar skeleton sonner` to generate `components/ui/*` rather than hand-writing them.
+
+Also create `apps/web/vitest.config.ts` now (Task 1 left `apps/web`'s `test` script as `vitest run --passWithNoTests` with no config file, since there were no real test files yet). **Exclude `**/dist/**`**, same as `apps/api` and `packages/shared` already do — Task 1 found that without it, Vitest also picks up and re-runs compiled `dist/*.test.js` output alongside the real `src/*.test.ts` source after a `pnpm --filter @dgta/web build`, silently double-running every test. Remove the now-unneeded `--passWithNoTests` flag from the `test` script once this task adds real test files.
 
 - [ ] **Step 2: `lib/api.ts`** — a small typed `fetch` wrapper: `apiGet<T>(path, schema: z.ZodType<T>)`, `apiPost<T>(path, body, schema)`, always `credentials: 'include'`, always attaches `X-CSRF-Token` from the (non-httpOnly) CSRF cookie on mutating calls, parses every response body through the matching Zod schema from `@dgta/shared` before returning it (never trust an unvalidated server response blindly, even though it's "our own" server — catches drift between client and server expectations immediately in dev).
 
@@ -2066,7 +2111,7 @@ This test is the one CLAUDE.md's "what green means" warning is most relevant to:
 
 - [ ] **Step 6: Run, verify fail → implement → verify pass, reading the full console output.**
 
-- [ ] **Step 7: Build the UI components.** `LoginPage.tsx`: email input (React Hook Form + Zod resolver using `RequestMagicLinkSchema`), submits to `POST /api/auth/magic-link`, shows a German confirmation message that doesn't reveal whether the address was recognized ("Falls diese E-Mail-Adresse bei uns registriert ist, wurde ein Anmeldelink verschickt."). `AssistantPage.tsx`: loads the assistant by slug via `GET /api/assistants/:slug`, renders `ChatLayout`. `ChatLayout`: `ConversationSidebar` (list, new, rename, delete — wired to Task 9's endpoints via TanStack Query) + `MessageList` (renders stored messages plus the in-flight streaming one from `useStreamingMessage`, via `react-markdown` + `remark-gfm` + `rehype-sanitize` — confirm `rehype-sanitize`'s default schema is being used or deliberately extended, never disabled, so raw HTML/script injection from a message is never rendered) + `MessageComposer` (multiline textarea, submit button, a "temporärer Chat" toggle that's visibly connected to `isTemporary` at conversation-creation time, stop/regenerate/copy actions wired to the cancel endpoint and to re-sending the last user message with a new idempotency key respectively).
+- [ ] **Step 7: Build the UI components.** `LoginPage.tsx` (route `/login`): email input (React Hook Form + Zod resolver using `RequestMagicLinkSchema`), submits to `POST /api/auth/magic-link`, shows a German confirmation message that doesn't reveal whether the address was recognized ("Falls diese E-Mail-Adresse bei uns registriert ist, wurde ein Anmeldelink verschickt."). `VerifyPage.tsx` (route `/auth/verify`): reads `token` from the query string via `react-router`'s `useSearchParams`; **does not** auto-submit on mount — shows the token and an explicit "Jetzt anmelden" button the member clicks, which calls `POST /api/auth/verify { token }` (this is deliberate: an auto-submitting GET-equivalent-on-load page is exactly as vulnerable to a mail client's link-prefetcher burning the one-time token as a bare `GET` API endpoint would have been); on success, navigates to the assistant page; on a 401, shows a German error with a link back to `/login` ("Dieser Anmeldelink ist ungültig oder abgelaufen."). `AssistantPage.tsx`: loads the assistant by slug via `GET /api/assistants/:slug`, renders `ChatLayout`. `ChatLayout`: `ConversationSidebar` (list, new, rename, delete — wired to Task 9's endpoints via TanStack Query) + `MessageList` (renders stored messages plus the in-flight streaming one from `useStreamingMessage`, via `react-markdown` + `remark-gfm` + `rehype-sanitize` — confirm `rehype-sanitize`'s default schema is being used or deliberately extended, never disabled, so raw HTML/script injection from a message is never rendered) + `MessageComposer` (multiline textarea, submit button, a "temporärer Chat" toggle that's visibly connected to `isTemporary` at conversation-creation time, stop/regenerate/copy actions wired to the cancel endpoint and to re-sending the last user message with a new idempotency key respectively).
 
 - [ ] **Step 8: Manually exercise the UI** per this session's instructions for frontend work: run `pnpm dev` (after `bin/dev-up` and seeding), open the app in a browser, log in via the magic link captured from Mailpit's UI at `http://localhost:8025`, send a message, confirm it streams, confirm cancel/regenerate/copy/rename/delete/dark-mode-toggle all function, confirm responsive layout at a phone width. Report this was actually done, not assumed.
 
@@ -2116,6 +2161,7 @@ test('member logs in via magic link, sends a message, sees a streamed reply, and
 
   const verifyUrl = await getLatestMagicLinkFor(email);
   await page.goto(verifyUrl);
+  await page.getByRole('button', { name: /Jetzt anmelden/i }).click();
 
   await expect(page).toHaveURL(/\/assistant\//);
   await page.getByRole('textbox', { name: /Nachricht/i }).fill('Hallo, wer bist du?');

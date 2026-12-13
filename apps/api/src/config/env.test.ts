@@ -1,0 +1,158 @@
+import { describe, expect, it } from 'vitest';
+import { loadEnv, EnvValidationError } from './env.js';
+
+const baseEnv = {
+  NODE_ENV: 'development',
+  PORT: '3000',
+  APP_URL: 'http://localhost:5173',
+  DATABASE_URL: 'postgresql://u:p@localhost:5432/db',
+  SESSION_SECRET: 'a'.repeat(64),
+  AI_PROVIDER: 'mock',
+  OPENAI_STORE: 'false',
+  AUTH_MODE: 'magic-link',
+  SMTP_HOST: 'localhost',
+  SMTP_PORT: '1025',
+  SMTP_FROM: 'no-reply@dgta.example',
+  INITIAL_ADMIN_EMAIL: 'admin@dgta.example',
+  LOG_LEVEL: 'info',
+};
+
+describe('loadEnv', () => {
+  it('parses a valid development env', () => {
+    const env = loadEnv(baseEnv);
+    expect(env.port).toBe(3000);
+    expect(env.aiProvider).toBe('mock');
+  });
+
+  it('rejects a missing SESSION_SECRET', () => {
+    const { SESSION_SECRET, ...rest } = baseEnv;
+    expect(() => loadEnv(rest)).toThrow(EnvValidationError);
+  });
+
+  it('rejects AUTH_MODE=oidc without OIDC_ISSUER in production', () => {
+    expect(() =>
+      loadEnv({ ...baseEnv, NODE_ENV: 'production', AUTH_MODE: 'oidc' }),
+    ).toThrow(EnvValidationError);
+  });
+
+  it('rejects OPENAI_STORE=true in production', () => {
+    expect(() =>
+      loadEnv({ ...baseEnv, NODE_ENV: 'production', OPENAI_STORE: 'true' }),
+    ).toThrow(EnvValidationError);
+  });
+
+  it('accepts a complete production env', () => {
+    const env = loadEnv({
+      ...baseEnv,
+      NODE_ENV: 'production',
+      APP_URL: 'https://ki.dgta.example',
+      SESSION_SECRET: 'b'.repeat(64),
+    });
+    expect(env.nodeEnv).toBe('production');
+  });
+
+  it('rejects an invalid APP_URL', () => {
+    expect(() => loadEnv({ ...baseEnv, APP_URL: 'not-a-url' })).toThrow(
+      EnvValidationError,
+    );
+  });
+
+  it('rejects an invalid AI_PROVIDER value', () => {
+    expect(() => loadEnv({ ...baseEnv, AI_PROVIDER: 'anthropic' })).toThrow(
+      EnvValidationError,
+    );
+  });
+
+  it('rejects AUTH_MODE=oidc missing only OIDC_CLIENT_SECRET in production', () => {
+    expect(() =>
+      loadEnv({
+        ...baseEnv,
+        NODE_ENV: 'production',
+        APP_URL: 'https://ki.dgta.example',
+        SESSION_SECRET: 'b'.repeat(64),
+        AUTH_MODE: 'oidc',
+        OIDC_ISSUER: 'https://idp.dgta.example',
+        OIDC_CLIENT_ID: 'client-id',
+      }),
+    ).toThrow(EnvValidationError);
+  });
+
+  it('accepts AUTH_MODE=oidc with all OIDC fields set in production', () => {
+    const env = loadEnv({
+      ...baseEnv,
+      NODE_ENV: 'production',
+      APP_URL: 'https://ki.dgta.example',
+      SESSION_SECRET: 'b'.repeat(64),
+      AUTH_MODE: 'oidc',
+      OIDC_ISSUER: 'https://idp.dgta.example',
+      OIDC_CLIENT_ID: 'client-id',
+      OIDC_CLIENT_SECRET: 'client-secret',
+    });
+    expect(env.authMode).toBe('oidc');
+  });
+
+  it('rejects a non-numeric PORT', () => {
+    expect(() => loadEnv({ ...baseEnv, PORT: 'abc' })).toThrow(
+      EnvValidationError,
+    );
+  });
+
+  it('rejects a non-numeric SMTP_PORT', () => {
+    expect(() => loadEnv({ ...baseEnv, SMTP_PORT: 'abc' })).toThrow(
+      EnvValidationError,
+    );
+  });
+
+  it('rejects a SESSION_SECRET shorter than 64 chars in production', () => {
+    expect(() =>
+      loadEnv({
+        ...baseEnv,
+        NODE_ENV: 'production',
+        APP_URL: 'https://ki.dgta.example',
+        SESSION_SECRET: 'short',
+      }),
+    ).toThrow(EnvValidationError);
+  });
+
+  it('treats empty optional values (e.g. unset OIDC_ISSUER="") as absent in development', () => {
+    const env = loadEnv({
+      ...baseEnv,
+      OPENAI_API_KEY: '',
+      OIDC_ISSUER: '',
+      OIDC_CLIENT_ID: '',
+      OIDC_CLIENT_SECRET: '',
+    });
+    expect(env.openaiApiKey).toBeUndefined();
+  });
+
+  it('rejects AUTH_MODE=oidc with empty-string OIDC fields in production', () => {
+    expect(() =>
+      loadEnv({
+        ...baseEnv,
+        NODE_ENV: 'production',
+        APP_URL: 'https://ki.dgta.example',
+        SESSION_SECRET: 'b'.repeat(64),
+        AUTH_MODE: 'oidc',
+        OIDC_ISSUER: '',
+        OIDC_CLIENT_ID: '',
+        OIDC_CLIENT_SECRET: '',
+      }),
+    ).toThrow(EnvValidationError);
+  });
+
+  it('parses a NODE_ENV=test env (vitest sets this for its own run)', () => {
+    const env = loadEnv({ ...baseEnv, NODE_ENV: 'test' });
+    expect(env.nodeEnv).toBe('test');
+  });
+
+  it('exposes the raw ZodIssue list on EnvValidationError', () => {
+    try {
+      const { SESSION_SECRET, ...rest } = baseEnv;
+      loadEnv(rest);
+      expect.unreachable('loadEnv should have thrown');
+    } catch (error) {
+      expect(error).toBeInstanceOf(EnvValidationError);
+      expect((error as EnvValidationError).issues.length).toBeGreaterThan(0);
+    }
+  });
+});

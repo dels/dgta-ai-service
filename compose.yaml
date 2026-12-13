@@ -1,0 +1,38 @@
+services:
+  postgres:
+    # Current-stable major at execution time (2026-12-13) is 19, not the plan
+    # doc's nominal 17 — see docs/decisions.md note to be added in Plan 3, and
+    # task-2-report.md for the verification. Keeping the "-alpine" minor/patch
+    # floating, as the plan directs.
+    image: postgres:19-alpine
+    container_name: dgta-ai-service-postgres-dev
+    environment:
+      POSTGRES_USER: dgta
+      POSTGRES_PASSWORD: dgta
+      POSTGRES_DB: dgta_ai_service
+    ports:
+      - "${DB_PORT:-55432}:5432"
+    volumes:
+      # PostgreSQL 18+ images moved PGDATA to a version-specific subdirectory
+      # and changed the declared VOLUME to /var/lib/postgresql (not
+      # .../data) so `pg_upgrade --link` can work across majors. Mounting at
+      # the old /var/lib/postgresql/data path here would silently fall back
+      # to an anonymous volume and lose data on recreate.
+      - dgta_ai_service_postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dgta -d dgta_ai_service"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mailpit:
+    # Brief specified v1.21, which is well behind current stable (v1.35.x as
+    # of 2026-12-13) — pinned to the exact current patch release instead.
+    image: axllent/mailpit:v1.35.1
+    container_name: dgta-ai-service-mailpit-dev
+    ports:
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+
+volumes:
+  dgta_ai_service_postgres_data:

@@ -29,6 +29,10 @@ module.exports = [
     rules: {
       ...plugin.configs['recommended'].rules,
       ...plugin.configs['recommended-type-checked'].rules,
+      // Allows `const { secretField, ...rest } = obj` to destructure-and-drop
+      // a field (used by env.test.ts to build an env fixture missing one
+      // required key) without having to reference `secretField`.
+      '@typescript-eslint/no-unused-vars': ['error', { ignoreRestSiblings: true }],
     },
   },
   {

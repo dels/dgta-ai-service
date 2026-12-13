@@ -4,6 +4,7 @@ dist/
 build/
 .env
 .env.local
+compose.override.yaml
 *.log
 coverage/
 playwright-report/

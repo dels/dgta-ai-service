@@ -1,0 +1,30 @@
+# Example compose override for local customization.
+#
+# Copy this file to compose.override.yaml (gitignored, auto-loaded by
+# `docker compose` alongside compose.yaml) and edit it to taste — e.g. to
+# move Postgres off its default port, or to add a service like pgAdmin for
+# local DB inspection. Do not commit compose.override.yaml.
+#
+# Usage:
+#   cp compose.override.yaml.example compose.override.yaml
+#   docker compose up -d postgres mailpit
+
+services:
+  # Example: avoid a port collision with another project's Postgres by
+  # setting DB_PORT in your .env instead of editing this file — DB_PORT is
+  # already an environment-overridable variable in compose.yaml. This
+  # service block shows an *additional* override only compose.yaml doesn't
+  # already expose as a variable.
+  postgres:
+    ports:
+      - "55433:5432"
+
+  # Example: add pgAdmin for local DB inspection.
+  # pgadmin:
+  #   image: dpage/pgadmin4:9.9
+  #   container_name: dgta-ai-service-pgadmin-dev
+  #   environment:
+  #     PGADMIN_DEFAULT_EMAIL: admin@dgta.example
+  #     PGADMIN_DEFAULT_PASSWORD: admin
+  #   ports:
+  #     - "5050:80"

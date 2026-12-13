@@ -1,0 +1,112 @@
+#!/bin/sh
+# dev-up - start the local dev dependencies (PostgreSQL + Mailpit) for
+# dgta-ai-service and wait until PostgreSQL is actually ready.
+#
+# Runs `docker compose up -d postgres mailpit`, then polls the postgres
+# container's healthcheck (no fixed sleep) until it reports healthy or a
+# timeout is reached, then prints the manual steps you still need to run.
+
+set -eu
+
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
+
+timeout_seconds=${DEV_UP_TIMEOUT:-60}
+poll_interval_seconds=2
+postgres_container="dgta-ai-service-postgres-dev"
+
+print_help() {
+    cat <<'EOF'
+dev-up - start local dev dependencies (PostgreSQL + Mailpit)
+
+USAGE
+    bin/dev-up
+    bin/dev-up --help
+
+WHAT IT DOES
+    1. Runs `docker compose up -d postgres mailpit` (reads compose.yaml,
+       plus compose.override.yaml if you created one from the .example).
+    2. Polls the postgres container's healthcheck status every 2 seconds
+       (no fixed sleep) until it reports "healthy", until it reports
+       "unhealthy" (fails immediately), or until the timeout is reached.
+    3. Prints the commands you still need to run by hand - they don't
+       exist yet until Task 3 adds Prisma:
+         pnpm install
+         pnpm --filter @dgta/api exec prisma migrate deploy
+         pnpm --filter @dgta/api exec tsx prisma/seed.ts
+
+OPTIONS
+    -h, --help   Show this help and exit.
+
+ENVIRONMENT
+    DEV_UP_TIMEOUT   Seconds to wait for PostgreSQL to become healthy
+                      before giving up (default: 60).
+
+EXAMPLE
+    bin/dev-up
+    DEV_UP_TIMEOUT=120 bin/dev-up
+
+REQUIRES
+    Docker with the `docker compose` plugin, running and reachable.
+EOF
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help)
+            print_help
+            exit 0
+            ;;
+        *)
+            echo "dev-up: unknown option: $arg" >&2
+            echo "Run 'bin/dev-up --help' for usage." >&2
+            exit 1
+            ;;
+    esac
+done
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo "dev-up: docker is required but was not found on PATH." >&2
+    exit 1
+fi
+
+cd "$repo_root"
+
+echo "Starting postgres and mailpit (docker compose up -d)..."
+docker compose up -d postgres mailpit
+
+echo "Waiting for postgres to become healthy (timeout: ${timeout_seconds}s)..."
+elapsed=0
+while [ "$elapsed" -lt "$timeout_seconds" ]; do
+    status=$(docker inspect --format '{{.State.Health.Status}}' "$postgres_container" 2>/dev/null || echo "unknown")
+
+    case "$status" in
+        healthy)
+            echo "postgres is healthy."
+            break
+            ;;
+        unhealthy)
+            echo "dev-up: postgres reported unhealthy - check logs with:" >&2
+            echo "  docker compose logs postgres" >&2
+            exit 1
+            ;;
+    esac
+
+    sleep "$poll_interval_seconds"
+    elapsed=$((elapsed + poll_interval_seconds))
+done
+
+if [ "$status" != "healthy" ]; then
+    echo "dev-up: timed out after ${timeout_seconds}s waiting for postgres to become healthy (last status: $status)." >&2
+    echo "Check logs with: docker compose logs postgres" >&2
+    echo "Or raise the timeout: DEV_UP_TIMEOUT=120 bin/dev-up" >&2
+    exit 1
+fi
+
+echo
+echo "Mailpit UI available at: http://localhost:8025 (override with MAILPIT_UI_PORT in .env)"
+echo
+echo "Next steps (not run automatically - these don't exist until Task 3):"
+echo "  pnpm install"
+echo "  pnpm --filter @dgta/api exec prisma migrate deploy"
+echo "  pnpm --filter @dgta/api exec tsx prisma/seed.ts"

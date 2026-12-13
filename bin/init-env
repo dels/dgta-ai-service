@@ -97,13 +97,13 @@ default_admin_email=$(awk -F= '/^INITIAL_ADMIN_EMAIL=/{print $2; exit}' "$env_ex
 default_smtp_from=$(awk -F= '/^SMTP_FROM=/{print $2; exit}' "$env_example")
 
 printf 'Initial admin email [%s]: ' "$default_admin_email"
-read -r admin_email
+read -r admin_email || true
 if [ -z "$admin_email" ]; then
     admin_email=$default_admin_email
 fi
 
 printf 'Magic-link "from" address [%s]: ' "$default_smtp_from"
-read -r smtp_from
+read -r smtp_from || true
 if [ -z "$smtp_from" ]; then
     smtp_from=$default_smtp_from
 fi

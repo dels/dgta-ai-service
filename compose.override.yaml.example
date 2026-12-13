@@ -1,27 +1,29 @@
 # Example compose override for local customization.
 #
 # Copy this file to compose.override.yaml (gitignored, auto-loaded by
-# `docker compose` alongside compose.yaml) and edit it to taste — e.g. to
-# move Postgres off its default port, or to add a service like pgAdmin for
-# local DB inspection. Do not commit compose.override.yaml.
+# `docker compose` alongside compose.yaml) and edit it to taste - e.g. to
+# add a service like pgAdmin for local DB inspection. Do not commit
+# compose.override.yaml.
 #
 # Usage:
 #   cp compose.override.yaml.example compose.override.yaml
 #   docker compose up -d postgres mailpit
+#
+# NOTE on ports: to move Postgres/Mailpit off their default ports, set
+# DB_PORT / MAILPIT_SMTP_PORT / MAILPIT_UI_PORT in your .env instead of
+# overriding `ports:` here - compose.yaml already reads those as
+# environment-overridable variables. Compose MERGES `ports:` lists
+# additively across files rather than replacing them, so adding a second
+# `ports:` entry for postgres/mailpit here would bind an extra port
+# alongside the default, not replace it - only add a `ports:` override
+# below if you actually want an additional port bound.
 
 services:
-  # Example: avoid a port collision with another project's Postgres by
-  # setting DB_PORT in your .env instead of editing this file — DB_PORT is
-  # already an environment-overridable variable in compose.yaml. This
-  # service block shows an *additional* override only compose.yaml doesn't
-  # already expose as a variable.
-  postgres:
-    ports:
-      - "55433:5432"
-
-  # Example: add pgAdmin for local DB inspection.
+  # Example: add pgAdmin for local DB inspection. Verified current tag on
+  # Docker Hub as of 2026-12-13 - re-check before uncommenting if it's been
+  # a while.
   # pgadmin:
-  #   image: dpage/pgadmin4:9.9
+  #   image: dpage/pgadmin4:9.20.0
   #   container_name: dgta-ai-service-pgadmin-dev
   #   environment:
   #     PGADMIN_DEFAULT_EMAIL: admin@dgta.example

@@ -3,8 +3,9 @@
 # dgta-ai-service and wait until PostgreSQL is actually ready.
 #
 # Runs `docker compose up -d postgres mailpit`, then polls the postgres
-# container's healthcheck (no fixed sleep) until it reports healthy or a
-# timeout is reached, then prints the manual steps you still need to run.
+# service's healthcheck (via `docker compose ps --format`, no fixed sleep)
+# until it reports healthy or a timeout is reached, then prints the manual
+# steps you still need to run.
 
 set -eu
 
@@ -13,7 +14,13 @@ repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
 
 timeout_seconds=${DEV_UP_TIMEOUT:-60}
 poll_interval_seconds=2
-postgres_container="dgta-ai-service-postgres-dev"
+
+case "$timeout_seconds" in
+    ''|*[!0-9]*)
+        echo "dev-up: DEV_UP_TIMEOUT must be a positive integer number of seconds, got: $timeout_seconds" >&2
+        exit 1
+        ;;
+esac
 
 print_help() {
     cat <<'EOF'
@@ -26,9 +33,10 @@ USAGE
 WHAT IT DOES
     1. Runs `docker compose up -d postgres mailpit` (reads compose.yaml,
        plus compose.override.yaml if you created one from the .example).
-    2. Polls the postgres container's healthcheck status every 2 seconds
-       (no fixed sleep) until it reports "healthy", until it reports
-       "unhealthy" (fails immediately), or until the timeout is reached.
+    2. Polls the postgres service's healthcheck status every 2 seconds
+       (via `docker compose ps --format`, no fixed sleep) until it reports
+       "healthy", until it reports "unhealthy" (fails immediately), or
+       until the timeout is reached.
     3. Prints the commands you still need to run by hand - they don't
        exist yet until Task 3 adds Prisma:
          pnpm install
@@ -77,8 +85,9 @@ docker compose up -d postgres mailpit
 
 echo "Waiting for postgres to become healthy (timeout: ${timeout_seconds}s)..."
 elapsed=0
+status=unknown
 while [ "$elapsed" -lt "$timeout_seconds" ]; do
-    status=$(docker inspect --format '{{.State.Health.Status}}' "$postgres_container" 2>/dev/null || echo "unknown")
+    status=$(docker compose ps --format '{{.Health}}' postgres 2>/dev/null || echo "unknown")
 
     case "$status" in
         healthy)

@@ -11,7 +11,7 @@ services:
       POSTGRES_PASSWORD: dgta
       POSTGRES_DB: dgta_ai_service
     ports:
-      - "${DB_PORT:-55432}:5432"
+      - "127.0.0.1:${DB_PORT:-55432}:5432"
     volumes:
       # PostgreSQL 18+ images moved PGDATA to a version-specific subdirectory
       # and changed the declared VOLUME to /var/lib/postgresql (not
@@ -31,8 +31,8 @@ services:
     image: axllent/mailpit:v1.35.1
     container_name: dgta-ai-service-mailpit-dev
     ports:
-      - "${MAILPIT_SMTP_PORT:-1025}:1025"
-      - "${MAILPIT_UI_PORT:-8025}:8025"
+      - "127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025"
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
 
 volumes:
   dgta_ai_service_postgres_data:

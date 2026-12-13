@@ -86,7 +86,7 @@ docker compose up -d postgres mailpit
 echo "Waiting for postgres to become healthy (timeout: ${timeout_seconds}s)..."
 elapsed=0
 status=unknown
-while [ "$elapsed" -lt "$timeout_seconds" ]; do
+while :; do
     status=$(docker compose ps --format '{{.Health}}' postgres 2>/dev/null || echo "unknown")
 
     case "$status" in
@@ -101,8 +101,21 @@ while [ "$elapsed" -lt "$timeout_seconds" ]; do
             ;;
     esac
 
-    sleep "$poll_interval_seconds"
-    elapsed=$((elapsed + poll_interval_seconds))
+    # Check the deadline *before* sleeping again, and shorten the final
+    # sleep so a timeout is reported within ~timeout_seconds, not
+    # timeout_seconds + one full poll interval.
+    if [ "$elapsed" -ge "$timeout_seconds" ]; then
+        break
+    fi
+
+    remaining=$((timeout_seconds - elapsed))
+    if [ "$remaining" -lt "$poll_interval_seconds" ]; then
+        sleep_for=$remaining
+    else
+        sleep_for=$poll_interval_seconds
+    fi
+    sleep "$sleep_for"
+    elapsed=$((elapsed + sleep_for))
 done
 
 if [ "$status" != "healthy" ]; then

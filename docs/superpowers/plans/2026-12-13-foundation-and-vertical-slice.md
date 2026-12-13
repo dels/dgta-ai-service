@@ -25,6 +25,7 @@ These apply to every task below; re-check them whenever a step seems to conflict
 - **UTC everywhere.** All `DateTime` columns are stored and reasoned about in UTC; the one exception is the UI layer formatting a date for display, which must use `Intl.DateTimeFormat` with explicit `timeZone` where it matters, not implicit locale TZ.
 - **English identifiers, German UI copy.** Variable/function/file/table/column names, comments, commit-adjacent docs: English. Any string literal a member or admin reads in the browser: German.
 - **No placeholder UI.** Don't ship a button, tab, or menu item that doesn't do what it visibly claims. If a Plan-1 task deliberately stops short of full functionality (e.g., OIDC admin configuration screen is Plan 2), the corresponding UI entry point simply doesn't exist yet in Plan 1 — don't render a disabled stub.
+- **Every `bin/` shell script gets an accompanying automated test, not just manual verification.** (Task 2's review caught this gap after the fact — bin/init-env and bin/dev-up shipped with only hand-run verification.) Don't add a new shell-testing framework/dependency for this (no `bats`) — write a plain POSIX-`sh` test script (e.g. `bin/init-env.test.sh`) that runs the real script against a scratch directory with assertions (`[ "$actual" = "$expected" ] || { echo "FAIL: ..."; exit 1; }`) and a nonzero exit on any failure, covering at minimum: `--help`/`-h` exits 0 and prints something, the script's core success path, and its main documented failure mode (e.g. refusing to overwrite without `--force`). This applies to `bin/db-migrate` and `bin/db-seed` too once Task 3 creates them.
 - **Placeholder system prompt is explicitly marked.** Until the real CustomGPT prompt is supplied, the seed/migration data uses the literal string `[PLACEHOLDER: Original-Systemprompt noch nicht eingefügt — ersetzen vor Produktivbetrieb]` as the `systemPrompt` value, never silently invented wording.
 - **No paid API calls.** Nothing in this plan calls OpenAI with a real key. `OpenAIProvider` is implemented and unit-tested against a stubbed HTTP layer (`undici`'s `MockAgent`, or an injected fetch); it is never exercised end-to-end against the real API in this plan. Default `.env` / test config is `AI_PROVIDER=mock`.
 - **`store: false` is not a privacy guarantee by itself** — note this in code comments near the OpenAI provider and revisit in Plan 3's privacy docs; Plan 1 just needs to set it and reason about context correctly for reasoning-model response-item passthrough.
@@ -366,7 +367,7 @@ services:
       POSTGRES_PASSWORD: dgta
       POSTGRES_DB: dgta_ai_service
     ports:
-      - "${DB_PORT:-55432}:5432"
+      - "127.0.0.1:${DB_PORT:-55432}:5432"
     volumes:
       - dgta_ai_service_postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -379,12 +380,13 @@ services:
     image: axllent/mailpit:v1.21   # verify current stable tag
     container_name: dgta-ai-service-mailpit-dev
     ports:
-      - "${MAILPIT_SMTP_PORT:-1025}:1025"
-      - "${MAILPIT_UI_PORT:-8025}:8025"
+      - "127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025"
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
 
 volumes:
   dgta_ai_service_postgres_data:
 ```
+**Every port mapping is prefixed `127.0.0.1:`, deliberately — never leave a bare `host:container` mapping on this project.** Without the host-IP prefix, Docker publishes the port on all interfaces (`0.0.0.0`), not just localhost; on a machine where Docker's host networking is LAN-reachable (the default on native Linux Docker, and configurable on Docker Desktop), that would expose the dev Postgres (trivial `dgta`/`dgta` credentials) and Mailpit's inbox — which holds every member's magic-link login email — to other devices on the same network, directly contradicting `.env.example`'s own "local-only" framing of these ports. This applies to every compose file and every future port mapping in this plan (Plan 2/3 included), not just this one.
 This is the **development** compose file (per CLAUDE.md: `compose.yaml` + a `compose.override.yaml.example`, not `docker-compose.yml`). `DB_PORT` defaults to the uncommon `55432` rather than `5432` specifically to avoid colliding with a developer's own local Postgres, and both container names are namespaced with the project name to avoid collisions with other projects' dev containers — satisfies the "random port and container name" rule without actually randomizing on every run (a fixed-but-unusual, overridable port is more usable for repeated local dev than a different port each run; document this reading of the rule in `docs/decisions.md` in Plan 3).
 
 `compose.override.yaml.example`: a copyable example showing how to override, e.g., `DB_PORT` or add a pgAdmin service — copy to `compose.override.yaml` (gitignored) to customize.

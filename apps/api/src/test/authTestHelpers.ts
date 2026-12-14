@@ -11,7 +11,7 @@ import type { Mailer } from '../modules/auth/mailer.js';
  * every test that requests a magic link for a real, ACTIVE user would fall
  * through to the default real `SmtpMailer`, making the suite depend on a
  * live SMTP relay (Mailpit) being reachable. `.send` is a spy so a test (or
- * {@link loginAsTestUser} below) can inspect what was "sent" to extract the
+ * {@link loginViaMagicLink} below) can inspect what was "sent" to extract the
  * magic-link token.
  */
 export type CapturingMailer = { send: ReturnType<typeof vi.fn> } & Mailer;
@@ -89,7 +89,7 @@ export interface LoggedInTestSession {
  * injected `Mailer` (`createApp({ ..., mailer })`) — this function only
  * drives the HTTP flow, it never touches Prisma directly.
  */
-export async function loginAsTestUser(
+export async function loginViaMagicLink(
   app: Express,
   mailer: CapturingMailer,
   email: string,
@@ -99,7 +99,7 @@ export async function loginAsTestUser(
   const requestRes = await request(app).post('/api/auth/magic-link').send({ email });
   if (requestRes.status !== 202) {
     throw new Error(
-      `loginAsTestUser: POST /api/auth/magic-link for "${email}" returned ${requestRes.status}, expected 202. ` +
+      `loginViaMagicLink: POST /api/auth/magic-link for "${email}" returned ${requestRes.status}, expected 202. ` +
         `Body: ${JSON.stringify(requestRes.body)}`,
     );
   }
@@ -107,7 +107,7 @@ export async function loginAsTestUser(
   const call = mailer.send.mock.calls[callsBefore] as [{ text: string }] | undefined;
   if (!call) {
     throw new Error(
-      `loginAsTestUser: mailer.send was not called for "${email}" — is that user ACTIVE in the test database?`,
+      `loginViaMagicLink: mailer.send was not called for "${email}" — is that user ACTIVE in the test database?`,
     );
   }
   const token = extractToken(call[0].text);
@@ -115,7 +115,7 @@ export async function loginAsTestUser(
   const verifyRes = await request(app).post('/api/auth/verify').send({ token });
   if (verifyRes.status !== 200) {
     throw new Error(
-      `loginAsTestUser: POST /api/auth/verify for "${email}" returned ${verifyRes.status}, expected 200. ` +
+      `loginViaMagicLink: POST /api/auth/verify for "${email}" returned ${verifyRes.status}, expected 200. ` +
         `Body: ${JSON.stringify(verifyRes.body)}`,
     );
   }
@@ -125,7 +125,7 @@ export async function loginAsTestUser(
   const cookieHeader = cookieHeaderFrom(cookies);
   const csrfCookie = cookies.find((c) => c.startsWith(`${CSRF_COOKIE_NAME}=`));
   if (!csrfCookie) {
-    throw new Error(`loginAsTestUser: no "${CSRF_COOKIE_NAME}" cookie found in the /verify response.`);
+    throw new Error(`loginViaMagicLink: no "${CSRF_COOKIE_NAME}" cookie found in the /verify response.`);
   }
   const csrfToken = csrfCookie.split(';')[0]!.split('=')[1]!;
 

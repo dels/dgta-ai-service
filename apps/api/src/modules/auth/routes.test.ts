@@ -7,7 +7,7 @@ import {
   cookieHeaderFrom,
   extractToken,
   fakeMailer,
-  loginAsTestUser as loginMemberViaMagicLink,
+  loginViaMagicLink,
   setCookieHeaders,
 } from '../../test/authTestHelpers.js';
 import { loginAsTestUser, startMockOidcProvider } from '../../test/mockOidcProvider.js';
@@ -22,11 +22,12 @@ import { MAGIC_LINK_RATE_LIMIT_MAX } from './rateLimit.js';
  * `fakeMailer`, `setCookieHeaders`, `cookieHeaderFrom`, and `extractToken`
  * used to be defined inline in this file; they now live in
  * `apps/api/src/test/authTestHelpers.ts` (Task 8), which also added
- * `loginAsTestUser` (imported above as `loginMemberViaMagicLink` to avoid a
- * name collision with `mockOidcProvider.ts`'s unrelated `loginAsTestUser`)
- * wrapping the full request-link -> verify -> cookie flow. The full-cycle
- * test below still drives that flow manually: it specifically asserts on
- * every intermediate step (status codes, cookie flags, the re-verify-fails
+ * `loginViaMagicLink` wrapping the full request-link -> verify -> cookie
+ * flow (named deliberately distinctly from `mockOidcProvider.ts`'s unrelated
+ * `loginAsTestUser`, imported separately below, to avoid a collision the
+ * first draft of this extraction ran into). The full-cycle test below still
+ * drives the magic-link flow manually: it specifically asserts on every
+ * intermediate step (status codes, cookie flags, the re-verify-fails
  * behavior, CSRF enforcement), so collapsing it into the helper would lose
  * the very assertions it exists to make. The two simpler expiry/disabled
  * tests further down only need the end state (a valid cookie header) and
@@ -287,7 +288,7 @@ describe('full magic-link cycle: request-link -> verify -> /me -> logout -> /me 
     const app = appWith({ mailer, clock });
 
     await getTestPrisma().user.create({ data: { email: 'expiring@test.local', role: 'MEMBER', status: 'ACTIVE' } });
-    const { cookieHeader } = await loginMemberViaMagicLink(app, mailer, 'expiring@test.local');
+    const { cookieHeader } = await loginViaMagicLink(app, mailer, 'expiring@test.local');
 
     const meBeforeExpiry = await request(app).get('/api/auth/me').set('Cookie', cookieHeader);
     expect(meBeforeExpiry.status).toBe(200);
@@ -304,7 +305,7 @@ describe('full magic-link cycle: request-link -> verify -> /me -> logout -> /me 
     const app = appWith({ mailer, clock });
 
     await getTestPrisma().user.create({ data: { email: 'soon-disabled@test.local', role: 'MEMBER', status: 'ACTIVE' } });
-    const { cookieHeader } = await loginMemberViaMagicLink(app, mailer, 'soon-disabled@test.local');
+    const { cookieHeader } = await loginViaMagicLink(app, mailer, 'soon-disabled@test.local');
 
     await getTestPrisma().user.update({ where: { email: 'soon-disabled@test.local' }, data: { status: 'DISABLED' } });
 

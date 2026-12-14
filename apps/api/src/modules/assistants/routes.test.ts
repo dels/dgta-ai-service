@@ -5,7 +5,7 @@ import request from 'supertest';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../../app.js';
 import { ManualClock } from '../../lib/clock.js';
-import { type CapturingMailer, fakeMailer, loginAsTestUser } from '../../test/authTestHelpers.js';
+import { type CapturingMailer, fakeMailer, loginViaMagicLink } from '../../test/authTestHelpers.js';
 import { testEnv } from '../../test/testEnv.js';
 import { getTestPrisma, resetTestDb } from '../../test/testPrisma.js';
 
@@ -23,7 +23,7 @@ function buildApp(): { app: Express; mailer: CapturingMailer } {
 /** Creates an ACTIVE member and logs them in via the real magic-link HTTP flow, returning the `Cookie:` header value. */
 async function loggedInMemberCookie(app: Express, mailer: CapturingMailer, email: string): Promise<string> {
   await getTestPrisma().user.create({ data: { email, role: 'MEMBER', status: 'ACTIVE' } });
-  const { cookieHeader } = await loginAsTestUser(app, mailer, email);
+  const { cookieHeader } = await loginViaMagicLink(app, mailer, email);
   return cookieHeader;
 }
 
@@ -156,6 +156,12 @@ describe('GET /api/assistants/:slug', () => {
     const res = await request(app).get('/api/assistants/does-not-exist').set('Cookie', cookieHeader);
 
     expect(res.status).toBe(404);
+    // Distinguishes this route's real 404 (application/problem+json, via
+    // ProblemDetailsError) from Express's own default 404 fallback
+    // (text/html, "Cannot GET ...") — a route that was never mounted at all
+    // would also produce a 404 status, so the status code alone can't tell
+    // "genuinely not found" apart from "this router doesn't exist".
+    expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
   });
 
   it('returns 404 for an assistant with no published version', async () => {
@@ -182,5 +188,6 @@ describe('GET /api/assistants/:slug', () => {
     const res = await request(app).get('/api/assistants/draft-only').set('Cookie', cookieHeader);
 
     expect(res.status).toBe(404);
+    expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
   });
 });

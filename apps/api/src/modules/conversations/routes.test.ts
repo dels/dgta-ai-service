@@ -466,6 +466,9 @@ describe('DELETE /api/conversations/:id', () => {
     expect(row).not.toBeNull();
     expect(row?.status).toBe('DELETED');
     expect(row?.deletedAt?.toISOString()).toBe(clock.now().toISOString());
+    // updatedAt must come from the injected ManualClock, not Prisma's
+    // schema-level @updatedAt (which would read the real system clock).
+    expect(row?.updatedAt.toISOString()).toBe(clock.now().toISOString());
   });
 
   it('returns 404 (not a crash) when deleting an already-deleted conversation again', async () => {

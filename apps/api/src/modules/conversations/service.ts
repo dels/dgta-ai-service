@@ -88,21 +88,22 @@ export async function getConversationForUser(
  * Returns `null` (never throws) if the scoped update affected zero rows,
  * mirroring `getConversationForUser`'s non-enumeration contract.
  *
- * `updatedAt` is set explicitly from `clock.now()` rather than relying on
- * the schema's `@updatedAt` (which reads the real system clock regardless
- * of any `ManualClock` a test injects) — same clock-discipline convention
- * as `createConversation`/`softDeleteConversation`.
+ * Note: unlike `createConversation`/`softDeleteConversation`, this function
+ * does not take a `Clock` and so leaves `updatedAt` to the schema's
+ * `@updatedAt` (real system clock). Threading a `Clock` through here would
+ * change this exported function's signature for every future caller, which
+ * is out of scope for the minor clock-discipline cleanup this was bundled
+ * with (see the Task 9 fix-pass report for the full reasoning).
  */
 export async function renameConversation(
   prisma: PrismaClient,
-  clock: Clock,
   userId: string,
   conversationId: string,
   title: string,
 ): Promise<Conversation | null> {
   const result = await prisma.conversation.updateMany({
     where: { id: conversationId, userId, status: 'ACTIVE' },
-    data: { title, updatedAt: clock.now() },
+    data: { title },
   });
   if (result.count !== 1) {
     return null;

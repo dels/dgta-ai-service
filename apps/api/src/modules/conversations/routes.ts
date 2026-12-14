@@ -140,13 +140,7 @@ export function createConversationsRouter(deps: ConversationsRouterDeps): Router
           return;
         }
 
-        const updated = await renameConversation(
-          deps.prisma,
-          deps.clock,
-          req.user!.id,
-          conversation.id,
-          parseResult.data.title,
-        );
+        const updated = await renameConversation(deps.prisma, req.user!.id, conversation.id, parseResult.data.title);
         if (!updated) {
           // TOCTOU: deleted by a concurrent request between the pre-check
           // above and this write — reads as "not found" either way, never

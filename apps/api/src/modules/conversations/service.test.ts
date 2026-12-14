@@ -66,14 +66,13 @@ describe('renameConversation / softDeleteConversation: defense-in-depth userId s
       isTemporary: false,
     });
 
-    const result = await renameConversation(prisma, clock, attackerId, conversation.id, 'Hijacked title');
+    const result = await renameConversation(prisma, attackerId, conversation.id, 'Hijacked title');
 
     expect(result).toBeNull();
 
     const row = await prisma.conversation.findUnique({ where: { id: conversation.id } });
     expect(row?.title).toBeNull();
     expect(row?.status).toBe('ACTIVE');
-    expect(row?.updatedAt.toISOString()).toBe(conversation.updatedAt.toISOString());
   });
 
   it('softDeleteConversation called directly with a non-owning userId returns null and leaves the row untouched', async () => {

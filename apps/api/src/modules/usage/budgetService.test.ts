@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import type { PrismaClient } from '@prisma/client';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ManualClock } from '../../lib/clock.js';
@@ -299,6 +300,16 @@ describe('reserveBudget', () => {
     expect(secondResult).toEqual({ rejected: true, reason: 'member_concurrency_limit' });
   });
 
+  /**
+   * This test exercises the REAL race window Postgres actually schedules between two concurrent
+   * `reserveBudget` calls, which is valuable (it's the closest thing to the real production
+   * scenario) but, per task-11-report.md, only reproduces a GLOBAL-lock-removal regression
+   * probabilistically (measured at 6/20 runs, ~30%, without an injected delay widening the window)
+   * — a real regression in the lock could pass CI undetected most of the time. Kept alongside the
+   * DETERMINISTIC version below (which constructs the race window itself, rather than hoping to
+   * land in it) rather than replaced by it, since this one covers the unmodified, natural code path
+   * with nothing artificial interposed.
+   */
   it('two concurrent reservations for the SAME member in two DIFFERENT conversations: exactly one succeeds when maxConcurrentGenerationsPerMember is 1', async () => {
     const prisma = getTestPrisma();
     const clock = new ManualClock(CLOCK_START);
@@ -329,6 +340,163 @@ describe('reserveBudget', () => {
         maxConcurrentGenerationsPerMember: 1,
       }),
     ]);
+
+    const results = [resultA, resultB];
+    const succeeded = results.filter((r) => 'generationId' in r);
+    const rejected = results.filter((r) => 'rejected' in r);
+    expect(succeeded).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]).toEqual({ rejected: true, reason: 'member_concurrency_limit' });
+  });
+
+  /**
+   * Deterministic hardening pass for the invariant above (added per task-11-report.md's "known
+   * gaps" section and a later review — see that file's "Fix pass" section for the full writeup).
+   * `reserveBudget`'s correctness depends entirely on the GLOBAL `UsageBudget` row's
+   * `SELECT ... FOR UPDATE` lock serializing every reservation attempt system-wide; the test above
+   * only catches a lock-removal regression ~30% of the time because it waits for Postgres to
+   * naturally schedule both calls into the tiny real gap between a `count()` read and an `INSERT`.
+   *
+   * This test instead constructs that race window itself, deterministically, using a SEPARATE
+   * test-only lock this test's own connection takes — no seam, hook, or test-only branch is added
+   * to `reserveBudget` or any other production code:
+   *
+   *   1. This test opens its own transaction and runs `LOCK TABLE "Generation" IN SHARE MODE`,
+   *      then holds that transaction open under its own control. SHARE conflicts with the ROW
+   *      EXCLUSIVE lock any `INSERT INTO "Generation"` needs, but not with ordinary reads or with a
+   *      `SELECT ... FOR UPDATE` on a DIFFERENT table (`UsageBudget`) — so it blocks exactly the one
+   *      statement each `reserveBudget` call eventually reaches (`tx.generation.create`), and
+   *      nothing earlier.
+   *   2. Both reservation attempts (same member, two different conversations, limit 1) are started
+   *      concurrently. Whichever way the production code behaves, BOTH end up blocked on some lock
+   *      before either can commit:
+   *        - GLOBAL lock intact: whichever call acquires the GLOBAL row lock first reads all the
+   *          way through to its own `Generation` insert and blocks there (on this test's SHARE
+   *          lock); the other call blocks much earlier, trying to acquire that SAME already-held
+   *          GLOBAL row lock.
+   *        - GLOBAL lock removed/weakened: neither call blocks early — both reach their own
+   *          `Generation` insert concurrently (each having read a stale concurrency count of 0) and
+   *          block there instead, on the same SHARE lock.
+   *      Either way, this test polls `pg_locks` — via plain, non-transactional queries on the shared
+   *      `prisma` client, not from inside any held transaction, since a snapshotted read from inside
+   *      one could show stale waiter state — until it observes 2 distinct backend pids genuinely
+   *      waiting on some lock, with a bounded 3-second deadline so a broken setup fails loudly
+   *      instead of hanging.
+   *   3. Only then does this test release its own SHARE lock. The two scenarios now diverge:
+   *        - GLOBAL lock intact: the first call's insert proceeds and commits, releasing the GLOBAL
+   *          row lock; the second call's `SELECT ... FOR UPDATE` then acquires it, re-reads the
+   *          (now up-to-date) concurrency count, sees 1 open generation >= the limit of 1, and is
+   *          rejected with `member_concurrency_limit` — exactly one success, one rejection.
+   *        - GLOBAL lock removed/weakened: both calls' already-read (stale) concurrency counts of 0
+   *          are never re-checked against each other — both inserts proceed and both succeed — two
+   *          successes for one member at a limit of 1, the exact bug this lock exists to prevent.
+   *
+   * Verified empirically while writing this test (10 runs each way, not a single run extrapolated —
+   * see task-11-report.md's "Fix pass" section for the exact commands and output): with the GLOBAL
+   * lock's `SELECT ... FOR UPDATE` statement commented out in `reserveBudget`, this test failed
+   * 10/10 runs; with it restored, this test passed 10/10 runs.
+   *
+   * Scope, stated precisely (not oversold): this catches the GLOBAL lock being REMOVED, made a
+   * no-op (e.g. a typo'd `scope` value matching no row), or weakened to a non-blocking mode (e.g.
+   * `FOR SHARE` instead of `FOR UPDATE`) — anything that lets a second `reserveBudget` call read
+   * through to its own insert before the first commits. It does NOT catch the lock being moved to
+   * the wrong ROW (e.g. the member's own `UsageBudget` row instead of the GLOBAL one): that would
+   * still serialize this exact scenario (same member, both calls) correctly, while silently
+   * breaking the cross-member GLOBAL-budget-sum guarantee instead — a different invariant, not
+   * covered by a deterministic test here.
+   */
+  it('two concurrent reservations for the SAME member in two DIFFERENT conversations: GLOBAL-lock removal is caught deterministically, not probabilistically', async () => {
+    const prisma = getTestPrisma();
+    const clock = new ManualClock(CLOCK_START);
+    const { userId, assistantId, assistantVersionId } = await setupBasicFixture(prisma);
+    await seedMemberBudget(prisma, userId, 1_000_000n);
+    const conversationA = await createConversationFor(prisma, userId, assistantId, assistantVersionId);
+    const conversationB = await createConversationFor(prisma, userId, assistantId, assistantVersionId);
+
+    let releaseGenerationTableLock: () => void = () => {};
+    const generationTableLockHeld = new Promise<void>((resolve) => {
+      releaseGenerationTableLock = resolve;
+    });
+    // A dedicated interactive transaction, held open under this test's own control (not Prisma's
+    // default 5s transaction timeout — raised here since the poll loop below may need up to 3s
+    // before either releasing this lock or failing loudly).
+    const lockTxDone = prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRawUnsafe('LOCK TABLE "Generation" IN SHARE MODE');
+        await generationTableLockHeld;
+      },
+      { timeout: 10_000 },
+    );
+
+    const reservationParamsA = {
+      userId,
+      conversationId: conversationA,
+      idempotencyKey: 'det-race-a',
+      assistantVersionId,
+      provider: 'mock',
+      model: 'mock-default',
+      estimatedMaxCostMicros: 100n,
+      maxConcurrentGenerationsPerMember: 1,
+    };
+    const reservationParamsB = {
+      userId,
+      conversationId: conversationB,
+      idempotencyKey: 'det-race-b',
+      assistantVersionId,
+      provider: 'mock',
+      model: 'mock-default',
+      estimatedMaxCostMicros: 100n,
+      maxConcurrentGenerationsPerMember: 1,
+    };
+    const reservePromiseA = reserveBudget(prisma, clock, reservationParamsA);
+    const reservePromiseB = reserveBudget(prisma, clock, reservationParamsB);
+
+    let waitingPidCount = 0;
+    try {
+      // Poll pg_locks joined against pg_stat_activity, scoped to THIS test database (pg_locks is
+      // server-wide — a sibling worktree or another session's tests running against a different
+      // database on the same Postgres server could otherwise add a foreign waiter, which would make
+      // the ">= 2" check below pass without both A and B actually being blocked, silently
+      // undermining the "deterministic by construction" property this test exists for). Scoping is
+      // done via pg_stat_activity.datname, NOT pg_locks.database — B's wait on A's already-held
+      // UsageBudget row lock shows up as a `transactionid`-classed lock with a NULL `database`
+      // column, so filtering on pg_locks.database directly would miss exactly the waiter this test
+      // most needs to see.
+      //
+      // Run as plain, non-transactional queries on the shared `prisma` client, not from inside any
+      // transaction of this test's own: pg_stat_activity's statistics are snapshotted once per
+      // transaction in Postgres (documented behavior, unlike pg_locks' live lock-manager state), so
+      // polling it from inside a held transaction could keep seeing a stale snapshot and never
+      // observe the second waiter.
+      const pollDeadline = Date.now() + 3_000;
+      while (Date.now() < pollDeadline) {
+        const rows = await prisma.$queryRaw<{ count: bigint }[]>`
+          SELECT count(DISTINCT l.pid) AS count
+          FROM pg_locks l
+          WHERE NOT l.granted
+            AND l.pid IN (SELECT pid FROM pg_stat_activity WHERE datname = current_database())
+        `;
+        waitingPidCount = Number(rows[0]?.count ?? 0n);
+        if (waitingPidCount >= 2) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      // Setup sanity check: this test is only valid evidence if it actually got both calls into a
+      // blocked state before proceeding — otherwise a timeout here would silently degrade this test
+      // back into a probabilistic one.
+      expect(waitingPidCount).toBeGreaterThanOrEqual(2);
+    } finally {
+      // Always release this test's own lock and let every promise it started settle, even if the
+      // poll above timed out or threw — otherwise the SHARE lock stays held for up to the
+      // transaction's 10s timeout, the NEXT test's resetTestDb() TRUNCATE blocks behind it, and the
+      // abandoned reservePromiseA/B calls reject later as unhandled rejections misattributed to
+      // whichever test happens to be running by then: one failure here would cascade into others.
+      releaseGenerationTableLock();
+      await Promise.allSettled([lockTxDone, reservePromiseA, reservePromiseB]);
+    }
+
+    const [resultA, resultB] = await Promise.all([reservePromiseA, reservePromiseB]);
 
     const results = [resultA, resultB];
     const succeeded = results.filter((r) => 'generationId' in r);
@@ -839,6 +1007,36 @@ describe('settleGeneration', () => {
 
     const generation = await prisma.generation.findUnique({ where: { id: generationId } });
     expect(generation?.status).toBe('CANCELLED'); // unchanged by the second (rejected) call
+  });
+
+  /**
+   * Regression test added during a fix pass to settleGeneration's statement ordering (see
+   * task-11-report.md's "Fix pass" section). Reordering the atomic double-settle claim
+   * (`tx.usageReservation.updateMany({ where: { generationId, status: 'OPEN' }, ... })`) to run
+   * before the periodMonth lookup, so it is genuinely the transaction's first statement, had a side
+   * effect: for a generationId that doesn't exist AT ALL, the updateMany's WHERE clause also
+   * matches 0 rows — exactly the same as for an already-settled generation — so a naive reorder
+   * would make this function throw GenerationAlreadySettledError for a nonexistent id too, instead
+   * of the not-found error the OLD ordering produced (a leading `findUniqueOrThrow` that fails with
+   * Prisma's own P2025 for a missing row). Conflating "never existed" with "already settled"
+   * matters: Task 12 may choose to silently ignore GenerationAlreadySettledError (a benign
+   * double-settle race) — doing the same for a bogus/nonexistent id would swallow what should be a
+   * loud bug (a caller passing an id that was never reserved) instead.
+   */
+  it('settling a generationId that does not exist at all throws a not-found error, not GenerationAlreadySettledError', async () => {
+    const prisma = getTestPrisma();
+    const clock = new ManualClock(CLOCK_START);
+
+    const settlePromise = settleGeneration(prisma, clock, {
+      generationId: 'does-not-exist-at-all',
+      status: 'CANCELLED',
+      actualInputTokens: 0,
+      actualOutputTokens: 0,
+    });
+
+    await expect(settlePromise).rejects.not.toBeInstanceOf(GenerationAlreadySettledError);
+    await expect(settlePromise).rejects.toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+    await expect(settlePromise).rejects.toMatchObject({ code: 'P2025' });
   });
 
   /**

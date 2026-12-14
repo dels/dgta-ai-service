@@ -309,28 +309,54 @@ export async function settleGeneration(
   const now = clock.now();
 
   await prisma.$transaction(async (tx) => {
-    const reservation = await tx.usageReservation.findUniqueOrThrow({
-      where: { generationId: params.generationId },
-    });
-
-    // Atomically claims the right to settle this generation: the WHERE clause requires
-    // status: 'OPEN', and a Postgres UPDATE takes a row lock on the matched row for the rest of
-    // this transaction. A second settleGeneration call for the SAME generationId — sequential OR
-    // truly concurrent (Promise.all) — blocks on this same row lock until this transaction commits
-    // or rolls back, then re-evaluates status = 'OPEN' AFTER that (sees 'RELEASED') and affects 0
-    // rows, so it reliably throws below. This does NOT rely on the separate
-    // `UsageRecord.generationId` unique constraint also being violated (which only happens to fire
-    // when BOTH settle attempts would create a UsageRecord — e.g. both COMPLETED, or both charging
-    // a nonzero conservative amount; a double-settle where neither attempt creates a UsageRecord at
-    // all, e.g. both CANCELLED with zero actual usage, previously went through with no error at
-    // all — found via review, reproduced as a failing test first, see task-11-report.md).
+    // Atomically claims the right to settle this generation — the VERY FIRST statement in this
+    // transaction, deliberately: the WHERE clause requires status: 'OPEN', and a Postgres UPDATE
+    // takes a row lock on the matched row for the rest of this transaction. A second
+    // settleGeneration call for the SAME generationId — sequential OR truly concurrent
+    // (Promise.all) — blocks on this same row lock until this transaction commits or rolls back,
+    // then re-evaluates status = 'OPEN' AFTER that (sees 'RELEASED') and affects 0 rows, so it
+    // reliably throws below. This does NOT rely on the separate `UsageRecord.generationId` unique
+    // constraint also being violated (which only happens to fire when BOTH settle attempts would
+    // create a UsageRecord — e.g. both COMPLETED, or both charging a nonzero conservative amount; a
+    // double-settle where neither attempt creates a UsageRecord at all, e.g. both CANCELLED with
+    // zero actual usage, previously went through with no error at all — found via review,
+    // reproduced as a failing test first, see task-11-report.md).
+    //
+    // Running this claim before ANY other read (including the read below, which exists only to
+    // recover `periodMonth`) is not cosmetic: a future change that read the reservation first and
+    // used its `status` to decide whether to proceed would silently reintroduce the exact
+    // double-settle race this guard exists to prevent (fixed in a review pass — see
+    // task-11-report.md's "Fix pass" section for the earlier, wrong ordering this replaced).
     const claim = await tx.usageReservation.updateMany({
       where: { generationId: params.generationId, status: 'OPEN' },
       data: { status: 'RELEASED', releasedAt: now },
     });
     if (claim.count !== 1) {
+      // The updateMany above affects 0 rows both when the reservation exists but isn't OPEN
+      // (already settled) AND when no UsageReservation for this generationId exists at all (a
+      // bogus/nonexistent id). These must not be conflated: a caller passing a nonexistent id has
+      // a real bug worth surfacing loudly, whereas GenerationAlreadySettledError is a benign,
+      // expected outcome of a double-settle race that a caller (Task 12) may choose to silently
+      // ignore — doing that for a bogus id too would swallow the bug instead.
+      //
+      // This lookup runs ONLY on this failure path, to pick which error to throw — it is not a
+      // gate, cannot be skipped-around, and can only ever choose between two REJECTIONS, never
+      // turn a rejection into a success. It therefore cannot reintroduce the double-settle race
+      // the updateMany above exists to prevent; the atomic claim above remains the sole authority
+      // on whether a settle attempt is allowed to proceed. findUniqueOrThrow throws Prisma's own
+      // not-found error (P2025) when no such UsageReservation exists, preserving this function's
+      // pre-reorder behavior for a nonexistent id (reproduced as a regression test first — see
+      // budgetService.test.ts and task-11-report.md's "Fix pass" section).
+      await tx.usageReservation.findUniqueOrThrow({ where: { generationId: params.generationId } });
       throw new GenerationAlreadySettledError(params.generationId);
     }
+
+    // Read AFTER the claim has already succeeded, purely to recover `periodMonth` (not stored on
+    // `Generation`) — its `status` field (now 'RELEASED') must never be used to gate anything here;
+    // the updateMany above is the sole authority on whether this call is allowed to proceed.
+    const reservation = await tx.usageReservation.findUniqueOrThrow({
+      where: { generationId: params.generationId },
+    });
 
     const generation = await tx.generation.findUniqueOrThrow({ where: { id: params.generationId } });
 

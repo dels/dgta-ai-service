@@ -3,9 +3,16 @@ import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
 import { ProblemDetailsError, problemDetailsMiddleware } from './errors.js';
 
+/**
+ * Defaults to a no-op spy logger so these tests never fall through to
+ * `problemDetailsMiddleware`'s `console.error` fallback (which would print a
+ * real stack trace to the test runner's stderr on every run) — only the
+ * dedicated fallback test below deliberately exercises that branch, with
+ * `console.error` itself mocked.
+ */
 function appWithRoute(
   handler: express.RequestHandler,
-  opts?: { logger?: { error: (...args: unknown[]) => void } },
+  opts: { logger?: { error: (...args: unknown[]) => void } } = { logger: { error: vi.fn() } },
 ) {
   const app = express();
   app.get('/boom', handler);
@@ -50,7 +57,20 @@ describe('problemDetailsMiddleware', () => {
     expect((arg.err as Error).message).toBe('leaky stack trace detail');
   });
 
-  it('passes through an exposed 4xx error from middleware (e.g. body-parser payload-too-large) as problem+json, not a 500', async () => {
+  it('falls back to console.error when no logger is injected and the request has no req.log (e.g. a plain unit test)', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const app = express();
+    app.get('/boom', () => {
+      throw new Error('leaky stack trace detail');
+    });
+    app.use(problemDetailsMiddleware());
+    const res = await request(app).get('/boom');
+    expect(res.status).toBe(500);
+    expect(consoleError).toHaveBeenCalledTimes(1);
+    consoleError.mockRestore();
+  });
+
+  it('rejects a body larger than the configured limit with exactly 413, as problem+json, not a 500', async () => {
     const app = express();
     app.use(express.json({ limit: '1b' }));
     app.post('/boom', (_req, res) => {

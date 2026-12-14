@@ -3,8 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
-// Vitest does not load the repo's .env file on its own (unlike the `dev`
-// script's `--env-file` or prisma.config.ts's explicit load). Load it here
+// Vitest does not load the repo's .env file on its own (unlike server.ts's
+// explicit `process.loadEnvFile` call or prisma.config.ts's). Load it here
 // so DATABASE_URL_TEST reaches test files via `test.env` below. An inline
 // override (e.g. `DATABASE_URL_TEST=... vitest run`) still wins, since
 // loadEnvFile never overwrites an already-set variable.

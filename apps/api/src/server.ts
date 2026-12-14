@@ -37,6 +37,7 @@ const { getPrisma } = await import('./lib/db.js');
 const { SystemClock } = await import('./lib/clock.js');
 const { createLogger } = await import('./lib/logger.js');
 const { createGracefulShutdown } = await import('./lib/gracefulShutdown.js');
+const { attachListenErrorHandler } = await import('./lib/listenErrorHandling.js');
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -50,6 +51,11 @@ const app = createApp({ env, clock, prisma });
 const server = app.listen(env.port, () => {
   logger.info({ port: env.port }, 'HTTP server listening');
 });
+
+// Express 5's app.listen() callback above fires unconditionally, not only
+// on a successful bind (see listenErrorHandling.ts) — a real bind failure
+// (e.g. EADDRINUSE) surfaces separately as an 'error' event.
+attachListenErrorHandler({ server, logger, exit: (code) => process.exit(code) });
 
 const { shutdown } = createGracefulShutdown({
   server,

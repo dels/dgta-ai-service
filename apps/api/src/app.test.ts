@@ -36,12 +36,18 @@ describe('createApp', () => {
     expect(csp).not.toContain('unsafe-inline');
   });
 
-  it('rejects a JSON body larger than the configured limit with 413, not a crash', async () => {
+  it('rejects a JSON body larger than the configured 256kb limit with exactly 413, before routing', async () => {
+    // POST to a path with no registered route handler on purpose: express.json()
+    // runs before routing, so an oversized body on *any* path must still be
+    // rejected with 413 rather than falling through to a 404 — a weaker
+    // assertion (accepting either 404 or 413) would pass even if the
+    // `limit: '256kb'` option were silently dropped from app.ts.
     const res = await request(app())
       .post('/health/live')
       .set('Content-Type', 'application/json')
       .send({ big: 'x'.repeat(300_000) });
-    expect([404, 413]).toContain(res.status);
+    expect(res.status).toBe(413);
+    expect(res.headers['content-type']).toContain('application/problem+json');
   });
 
   it('renders a route that throws as application/problem+json via the error middleware', async () => {

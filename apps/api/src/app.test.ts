@@ -33,15 +33,21 @@ describe('createApp', () => {
     const csp = res.headers['content-security-policy'];
     expect(csp).toBeDefined();
     expect(csp).toContain("default-src 'self'");
-    // style-src is the ONE directive with 'unsafe-inline' — required by
-    // shadcn/Radix UI's runtime-computed floating/portal positioning (see
-    // Task 13's report + this file's own app.ts comment for the real
-    // browser evidence this decision was based on, not a guess).
-    // script-src stays unrelaxed: assert that explicitly, not just that
-    // *a* substring is present, so a future change can't silently widen it.
-    expect(csp).toContain("style-src 'self' 'unsafe-inline'");
+    // style-src allows exactly three things: 'self', and two specific
+    // SHA-256 hashes for the only two <style>-element injections observed
+    // in a real browser against the real built SPA (sonner's <Toaster> and
+    // Radix UI's ScrollArea scrollbar-hiding rule) — see this file's own
+    // app.ts comment for the full evidence. Deliberately NOT 'unsafe-inline'
+    // (broader than necessary) — assert its absence explicitly so a future
+    // change can't silently widen this back to a blanket allowance.
+    expect(csp).toContain(
+      "style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' " +
+        "'sha256-StEaX+se6YS7pqjzrzMIA0KaX9zF/8zAhvQXZAe5epY=' " +
+        "'sha256-vGQdhYJbTuF+M8iCn1IZCHpdkiICocWHDq4qnQF4Rjw='",
+    );
     expect(csp).toContain("script-src 'self'");
     expect(csp).not.toContain("script-src 'self' 'unsafe-inline'");
+    expect(csp).not.toContain('unsafe-inline');
     expect(csp).not.toContain('unsafe-eval');
   });
 

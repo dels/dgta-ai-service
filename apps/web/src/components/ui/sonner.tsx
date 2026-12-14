@@ -11,6 +11,7 @@ const Toaster = ({ ...props }: ToasterProps) => {
     <Sonner
       theme={theme}
       className="toaster group"
+      containerAriaLabel="Benachrichtigungen"
       icons={{
         success: (
           <CircleCheckIcon className="size-4" />

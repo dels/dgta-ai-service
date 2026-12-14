@@ -93,29 +93,45 @@ export function createApp(deps: {
   const app = express();
 
   // Task 13 revisited this now that apps/web's real Vite/Tailwind build
-  // exists: `style-src 'self'` alone (no `'unsafe-inline'`) was tested
-  // against the actual built SPA (production `vite build` output, served
-  // with this exact CSP header) in a real browser, not guessed. Tailwind
-  // 4's own output is a plain external stylesheet and needs nothing extra.
-  // The break is from shadcn/Radix UI's `Dialog`/`DropdownMenu`/
-  // `ScrollArea` and `sonner`'s notification region: each one computes its
-  // floating/portal position (and `sonner`'s CSS custom properties) at
-  // runtime and writes it via a `style` attribute — there is no static
-  // stylesheet way to express "wherever the trigger element currently is",
-  // and this SPA has no server-rendered-HTML pipeline to inject a
-  // per-request nonce into (Express serves only `/api`, not the built SPA,
-  // in this plan). Confirmed via a real Chrome CSP violation report
-  // (`style-src 'self'` blocked two concrete inline-style writes, both
-  // traced to sonner's notification `<section>` and a Radix-portaled
-  // element) BEFORE this directive was changed, and a clean run (no
-  // style-src violations across Dialog/DropdownMenu/ScrollArea/Toaster)
-  // AFTER adding `'unsafe-inline'` here — see task-13-report.md for the
-  // full before/after evidence. `script-src` stays `'self'` with no
-  // relaxation: the one other CSP console entry seen (a blocked `eval`) is
-  // a library's own try/catch-guarded eval-availability *feature probe*
-  // (confirmed by reading the minified source: `try{return
-  // Function(''),!0}catch{return false}`) that degrades gracefully when
-  // blocked — it needs no `'unsafe-eval'` to function correctly.
+  // exists. Method (not a guess): built the real SPA (`vite build`), served
+  // `dist/` with this exact CSP header (`vite preview`, see
+  // apps/web/vite.config.ts's own `preview` section), opened it in a real
+  // Chrome instance, and read the console while exercising every shadcn/
+  // Radix component this app uses (Dialog, DropdownMenu, ScrollArea,
+  // Toaster) plus dark-mode toggling.
+  //
+  // Tailwind 4's own output is a plain external stylesheet and needs
+  // nothing extra. React/Radix UI's floating/portal positioning (Dialog,
+  // DropdownMenu) is applied via the CSSOM `style` IDL property (`element.
+  // style.top = ...`, etc.), which `style-src` does NOT govern — opening
+  // each of those under the strictest `style-src 'self'` (no relaxation at
+  // all) produced zero violations. The ONLY two things that actually
+  // inject a `<style>` ELEMENT at runtime (which `style-src` DOES govern)
+  // are: (1) `sonner`'s `<Toaster>` (always mounted — writes an initial
+  // empty `<style>` then its real ~15kB stylesheet into it) and (2) Radix
+  // UI's `ScrollArea` (a small fixed stylesheet hiding the native
+  // scrollbar). Both confirmed by reading `document.querySelectorAll
+  // ('style')`'s actual content and independently recomputing each one's
+  // SHA-256 in-browser (`crypto.subtle.digest`) to match the exact hash
+  // Chrome's own blocked-request console message named — not assumed.
+  //
+  // Both are static, version-pinned library internals (no per-request/
+  // per-user interpolation — confirmed unchanged across a theme toggle),
+  // so this allowlists their exact content hashes instead of the much
+  // broader `'unsafe-inline'` (which would also permit a `<style>` tag
+  // injected by any other, unrelated future bug/XSS). **If `sonner` or
+  // `radix-ui` (currently pinned to 2.0.8 / 1.8.4) is ever upgraded and the
+  // UI looks unstyled/the scrollbar reappears, these hashes need
+  // regenerating** — reopen the app with this same strict CSP, and Chrome's
+  // own blocked-style console message states the new required hash
+  // directly; no manual hashing needed.
+  //
+  // `script-src` stays `'self'` with no relaxation at all: the one other
+  // CSP console entry seen (a blocked `eval`) was traced to the minified
+  // bundle via `grep` to a library's own try/catch-guarded eval-
+  // availability *feature probe* (`try{return Function(''),!0}catch{return
+  // false}`) that degrades gracefully when blocked — it needs no
+  // `'unsafe-eval'` to function correctly.
   app.use(
     helmet({
       contentSecurityPolicy: {
@@ -123,7 +139,14 @@ export function createApp(deps: {
           defaultSrc: ["'self'"],
           connectSrc: ["'self'"],
           imgSrc: ["'self'", 'data:'],
-          styleSrc: ["'self'", "'unsafe-inline'"],
+          styleSrc: [
+            "'self'",
+            // sonner@2.0.8's <Toaster>: an initial empty <style> write, then its real stylesheet.
+            "'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='",
+            "'sha256-StEaX+se6YS7pqjzrzMIA0KaX9zF/8zAhvQXZAe5epY='",
+            // radix-ui@1.8.4's ScrollArea: a fixed stylesheet hiding the native scrollbar.
+            "'sha256-vGQdhYJbTuF+M8iCn1IZCHpdkiICocWHDq4qnQF4Rjw='",
+          ],
         },
       },
     }),

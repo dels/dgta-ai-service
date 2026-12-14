@@ -37,7 +37,9 @@ export default defineConfig({
   // regardless of anything this app's own code does. Not itself evidence of
   // what a real deployment needs — this repo has no process yet that serves
   // the built SPA with any CSP header in production (Plan 3's concern) —
-  // only a convenient, repeatable way to reproduce that check locally.
+  // only a convenient, repeatable way to reproduce that check locally. Kept
+  // in exact sync with apps/api/src/app.ts's real Helmet CSP (same string);
+  // re-copy it here if that one ever changes.
   preview: {
     port: 4173,
     strictPort: true,
@@ -48,17 +50,12 @@ export default defineConfig({
       },
     },
     headers: {
-      // EXPERIMENT (see Task 13's report for the final decision + evidence):
-      // 'unsafe-inline' added to style-src only, to test whether that alone
-      // (no script-src relaxation) is sufficient for Radix UI's
-      // floating/portal positioning (Dialog, DropdownMenu, ScrollArea,
-      // Sonner's notification region all set inline `style` for computed
-      // position/z-index — there is no static-stylesheet way to express
-      // "wherever the trigger element currently is").
       'Content-Security-Policy':
         "default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';" +
         "frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'self';" +
-        "script-src-attr 'none';style-src 'self' 'unsafe-inline';upgrade-insecure-requests;connect-src 'self'",
+        "script-src-attr 'none';style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' " +
+        "'sha256-StEaX+se6YS7pqjzrzMIA0KaX9zF/8zAhvQXZAe5epY=' 'sha256-vGQdhYJbTuF+M8iCn1IZCHpdkiICocWHDq4qnQF4Rjw=';" +
+        "upgrade-insecure-requests;connect-src 'self'",
     },
   },
 });

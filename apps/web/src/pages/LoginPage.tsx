@@ -26,11 +26,13 @@ export default function LoginPage() {
     try {
       await apiFetch('/api/auth/magic-link', { method: 'POST', body: data });
     } catch {
-      // Deliberately swallowed: the confirmation message below is identical
-      // whether the request succeeded, the address is unknown, or (short
-      // of a genuine network failure) the request was rate-limited — the
-      // UI must never let a timing/response difference leak whether an
-      // address is registered.
+      // Deliberately swallowed, including a genuine network failure: the
+      // confirmation message below is identical whether the request
+      // succeeded, the address is unknown, or it was rate-limited — the UI
+      // must never let a response difference leak whether an address is
+      // registered. A real network outage still shows the same message;
+      // the member's only recourse either way is to try again later, same
+      // as if the address were simply unknown.
     }
     setSubmitted(true);
   });

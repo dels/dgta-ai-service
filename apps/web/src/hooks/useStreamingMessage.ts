@@ -159,8 +159,14 @@ export function useStreamingMessage(conversationId: string): UseStreamingMessage
             setStatus('error');
             return;
           }
+          // The real (English, developer-facing) error — e.g. a
+          // SseStreamEndedError or a "not text/event-stream" guard failure
+          // — is logged for debugging only, never shown to the member
+          // (Global Constraint: German UI copy for every user-facing
+          // string).
+          console.error('useStreamingMessage: unexpected error', err);
           setErrorTitle('Ein unerwarteter Fehler ist aufgetreten.');
-          setErrorDetail(err instanceof Error ? err.message : String(err));
+          setErrorDetail('Bitte versuche es erneut.');
           setStatus('error');
         }
       })();

@@ -14,6 +14,24 @@ export interface DisplayMessage {
   citations?: StreamingCitation[];
 }
 
+/**
+ * `@dgta/shared`'s `citation.url` is deliberately a plain, unvalidated
+ * string (Task 5's interfaces note: a real provider citation URL may be
+ * non-standard, so the *schema* never restricts it) — which means this is
+ * the one place that must, since it's rendered as a clickable `href`.
+ * Restrict to `http(s)` only; anything else (most importantly a
+ * `javascript:` URL) renders the citation as plain, non-clickable text
+ * instead.
+ */
+function isSafeCitationUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url, window.location.origin);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 interface MessageListProps {
   messages: DisplayMessage[];
   isLoadingHistory: boolean;
@@ -50,7 +68,7 @@ function Bubble({ message }: { message: DisplayMessage }) {
           <ul className="mt-2 space-y-1 border-t pt-2 text-xs opacity-80">
             {message.citations.map((citation, index) => (
               <li key={index}>
-                {citation.url ? (
+                {citation.url && isSafeCitationUrl(citation.url) ? (
                   <a href={citation.url} target="_blank" rel="noreferrer noopener" className="underline">
                     {citation.title}
                   </a>

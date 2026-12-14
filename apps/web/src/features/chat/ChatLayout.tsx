@@ -11,18 +11,12 @@ import { useTheme } from '@/lib/theme.js';
 import { ConversationSidebar } from './ConversationSidebar.js';
 import { MessageComposer } from './MessageComposer.js';
 import { MessageList, type DisplayMessage } from './MessageList.js';
+import { filterUnconfirmedTurns, resolvePendingTurn, type PendingTurn } from './pendingTurns.js';
 
 interface ActiveConversationProps {
   conversationId: string;
   isTemporary: boolean;
   pendingFirstMessage?: string;
-}
-
-interface PendingTurn {
-  /** Keyed by the request's idempotencyKey — stable across this turn's whole lifecycle. */
-  key: string;
-  user: DisplayMessage;
-  assistant?: DisplayMessage;
 }
 
 function ActiveConversation({ conversationId, isTemporary, pendingFirstMessage }: ActiveConversationProps) {
@@ -50,10 +44,7 @@ function ActiveConversation({ conversationId, isTemporary, pendingFirstMessage }
   );
 
   const unconfirmedTurns = useMemo(
-    () =>
-      isTemporary
-        ? pendingTurns
-        : pendingTurns.filter((turn) => !turn.assistant || !fetchedMessages.some((m) => m.id === turn.assistant!.id)),
+    () => filterUnconfirmedTurns(pendingTurns, fetchedMessages, isTemporary),
     [pendingTurns, fetchedMessages, isTemporary],
   );
 
@@ -115,16 +106,22 @@ function ActiveConversation({ conversationId, isTemporary, pendingFirstMessage }
     prevStatusRef.current = stream.status;
     if (prevStatus === stream.status) return;
 
-    if (stream.status === 'completed' && stream.messageId) {
-      const assistantMessage: DisplayMessage = {
-        id: stream.messageId,
-        role: 'ASSISTANT',
-        content: stream.content,
-        citations: stream.citations,
-      };
+    // All three terminal statuses go through the same resolution — see
+    // pendingTurns.ts's doc comment for why 'cancelled'/'error' need the
+    // same treatment as 'completed' (not just the latter, which was this
+    // app's original, buggy behavior: found via real browser verification,
+    // see Task 13's report).
+    if (stream.status === 'completed' || stream.status === 'cancelled' || stream.status === 'error') {
       const turnKey = activeTurnKeyRef.current;
       setPendingTurns((prev) =>
-        prev.map((turn) => (turn.key === turnKey ? { ...turn, assistant: assistantMessage } : turn)),
+        resolvePendingTurn({
+          turns: prev,
+          turnKey,
+          outcome: stream.status as 'completed' | 'cancelled' | 'error',
+          messageId: stream.messageId,
+          content: stream.content,
+          citations: stream.citations,
+        }),
       );
       if (!isTemporary) {
         void queryClient.invalidateQueries({ queryKey: ['conversations', conversationId, 'messages'] });
@@ -135,8 +132,8 @@ function ActiveConversation({ conversationId, isTemporary, pendingFirstMessage }
     }
     // Intentionally keyed on stream.status alone — the effect only ever
     // needs to react to a status *transition*, and the closed-over
-    // `stream`/`fetchedMessages`/`localTurns`/`isTemporary` values read
-    // inside are always this render's current ones regardless.
+    // `stream`/`fetchedMessages`/`isTemporary` values read inside are
+    // always this render's current ones regardless.
   }, [stream.status]);
 
   const handleStop = () => {

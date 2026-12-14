@@ -1,0 +1,292 @@
+import OpenAI from 'openai';
+import type { ResponseCreateParamsStreaming, ResponseUsage } from 'openai/resources/responses/responses';
+import type { AIProvider, AIRequest, AIStreamEvent } from './aiProvider.js';
+
+/**
+ * Exponential backoff base delays (ms) for the limited pre-visible-response retry policy
+ * (spec: "Verwende begrenzte Retries ... ausschließlich vor Beginn einer sichtbaren
+ * Antwort" — retry only before any `delta` has been yielded; once one has, surface the
+ * error instead of retrying). Actual delay = base + up to 20% jitter.
+ */
+const RETRY_BASE_DELAYS_MS = [500, 1500];
+const JITTER_RATIO = 0.2;
+
+/** Default per-attempt inactivity timeout: aborts and maps to a `timeout` error if no new
+ * stream data (not even a single SSE frame) arrives within this window of starting the
+ * attempt. A long legitimate answer keeps resetting nothing here — this is a single
+ * request-lifetime timeout, not an idle-between-chunks timeout; Task 11 may want to make
+ * this per-assistant-configurable. */
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+/** Sentinel distinguishing "we aborted because our own timeout fired" from "the caller's
+ * AbortSignal fired" when both ultimately abort the same per-attempt AbortController. */
+const TIMEOUT_REASON = Symbol('openai-provider-timeout');
+
+/** Internal-only: lets a terminal *stream-level* failure (`response.failed`, or a
+ * top-level `error` SSE item — as opposed to an HTTP-level thrown `APIError`, e.g. a 429
+ * before any stream even starts) flow through the exact same retry-eligibility decision
+ * in the `catch` block below, instead of duplicating that decision at each call site. */
+class OpenAIStreamFailureError extends Error {
+  constructor(
+    readonly code: 'rate_limited' | 'provider_error',
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export interface OpenAIProviderOptions {
+  apiKey: string;
+  /** Override only used by tests / non-standard deployments (e.g. Azure-fronted gateway). */
+  baseURL?: string;
+  /** Injection point for a stubbed HTTP layer in tests — see openAiProvider.test.ts. Never
+   * omit this in a test; omitting it falls back to the real global `fetch`. */
+  fetch?: typeof fetch;
+  /** Per-attempt request timeout in ms (see DEFAULT_TIMEOUT_MS doc above). */
+  timeoutMs?: number;
+  /** Injectable delay function for retry backoff — real `setTimeout` by default. Tests can
+   * inject a fast/fake one to avoid slowing the suite down with real waits. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Injectable jitter source (expected range [0, 1)) — tests inject `() => 0` for
+   * deterministic backoff assertions. */
+  random?: () => number;
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      resolve();
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function buildRequestBody(request: AIRequest): ResponseCreateParamsStreaming {
+  const input = request.messages.map((message) => ({ role: message.role, content: message.content }));
+  const tools = request.knowledgeVectorStoreId
+    ? [{ type: 'file_search' as const, vector_store_ids: [request.knowledgeVectorStoreId] }]
+    : undefined;
+
+  // SAFETY: `modelParameters` is an intentionally-open, caller-controlled bag of
+  // provider-specific knobs (temperature, top_p, ...) whose shape this module doesn't
+  // validate — that's the AssistantVersion admin UI's job (Plan 2). Every field that
+  // matters for correctness/safety (`model`, `input`, `instructions`,
+  // `max_output_tokens`, `stream`, `store`) is re-asserted *after* the spread below, so a
+  // caller-supplied value can never silently override one of those.
+  const base = {
+    ...request.modelParameters,
+    model: request.model,
+    instructions: request.systemPrompt,
+    input,
+    max_output_tokens: request.maxOutputTokens,
+    ...(tools ? { tools } : {}),
+    stream: true as const,
+    // `store: false` only means this response isn't retrievable later via
+    // GET /responses/{id} — it is NOT a privacy guarantee by itself (provider-side
+    // retention / zero-data-retention enrollment is a separate, org-level setting; see
+    // the Global Constraints note in the plan). Always set explicitly and placed last so
+    // nothing above (including a caller's `modelParameters`) can override it.
+    store: false as const,
+  };
+  return base;
+}
+
+function mapUsage(usage: ResponseUsage | undefined): {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+} {
+  if (!usage) {
+    // Known gap (flagged for Task 11, the budget/settlement service): the Responses API
+    // is documented to always include `usage` on a terminal `response.completed`/
+    // `response.incomplete` event, but the type marks it optional. If this branch ever
+    // fires in production it means a real response completed with no usage data — settle
+    // with zero rather than throwing away already-generated content, but this under-bills
+    // and should be investigated, not silently trusted.
+    return { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+  }
+  return {
+    inputTokens: usage.input_tokens,
+    cachedInputTokens: usage.input_tokens_details.cached_tokens,
+    outputTokens: usage.output_tokens,
+  };
+}
+
+/** Maps a Responses API `file_search`/web-search annotation to this module's citation
+ * shape. `snippet` is never populated here — getting it requires requesting
+ * `include: ['file_search_call.results']` separately, which is Plan 2's (RAG wiring)
+ * concern, not this task's. Annotation kinds this app doesn't have a UI for yet
+ * (container-file citations, file-path references) are skipped (return undefined) rather
+ * than guessed at. */
+function mapCitation(
+  annotation: { type: string; filename?: string; title?: string; url?: string } | null | undefined,
+): { title: string; url?: string; snippet?: string } | undefined {
+  if (!annotation) return undefined;
+  if (annotation.type === 'file_citation' && annotation.filename) {
+    return { title: annotation.filename };
+  }
+  if (annotation.type === 'url_citation' && annotation.title && annotation.url) {
+    return { title: annotation.title, url: annotation.url };
+  }
+  return undefined;
+}
+
+/**
+ * Wraps the `openai` SDK's Responses API streaming to translate OpenAI's real stream
+ * event types (`response.output_text.delta`, `response.completed`, etc. — confirmed
+ * against the installed `openai@7.74.0` SDK's own shipped type declarations, see
+ * task-10-report.md) into this module's `AIStreamEvent` union.
+ */
+export class OpenAIProvider implements AIProvider {
+  private readonly client: OpenAI;
+  private readonly timeoutMs: number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly random: () => number;
+
+  constructor(options: OpenAIProviderOptions) {
+    this.client = new OpenAI({
+      apiKey: options.apiKey,
+      baseURL: options.baseURL,
+      fetch: options.fetch,
+      // This provider implements its own narrowly-scoped retry policy (pre-visible-
+      // response only, see RETRY_BASE_DELAYS_MS) — disable the SDK's own generic retries
+      // so the two policies can't stack or race each other.
+      maxRetries: 0,
+    });
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.sleep = options.sleep ?? defaultSleep;
+    this.random = options.random ?? Math.random;
+  }
+
+  async *streamResponse(request: AIRequest, signal?: AbortSignal): AsyncIterable<AIStreamEvent> {
+    if (signal?.aborted) {
+      return;
+    }
+
+    const body = buildRequestBody(request);
+    let startedEmitted = false;
+    let deltaEmitted = false;
+    let content = '';
+    let attempt = 0;
+
+    while (true) {
+      const requestController = new AbortController();
+      const onCallerAbort = () => requestController.abort(signal?.reason);
+      signal?.addEventListener('abort', onCallerAbort, { once: true });
+      const timer = setTimeout(() => requestController.abort(TIMEOUT_REASON), this.timeoutMs);
+
+      try {
+        const stream = await this.client.responses.create(body, { signal: requestController.signal });
+        // NOTE: the timer stays armed for the full duration of this attempt — it is a
+        // whole-attempt timeout (connect + stream body), not just a connect timeout. It's
+        // only cleared in `finally`, once this attempt reaches a terminal outcome.
+
+        if (!startedEmitted) {
+          yield { type: 'started' };
+          startedEmitted = true;
+        }
+
+        for await (const event of stream) {
+          switch (event.type) {
+            case 'response.output_text.delta': {
+              deltaEmitted = true;
+              content += event.delta;
+              yield { type: 'delta', text: event.delta };
+              break;
+            }
+            case 'response.output_text.annotation.added': {
+              const citation = mapCitation(event.annotation);
+              if (citation) {
+                yield { type: 'citation', citation };
+              }
+              break;
+            }
+            case 'response.completed':
+            case 'response.incomplete': {
+              yield {
+                type: 'completed',
+                content,
+                usage: mapUsage(event.response.usage),
+                providerRequestId: event.response.id,
+              };
+              return;
+            }
+            case 'response.failed': {
+              const code = event.response.error?.code === 'rate_limit_exceeded' ? 'rate_limited' : 'provider_error';
+              throw new OpenAIStreamFailureError(code, event.response.error?.message ?? 'The OpenAI response failed.');
+            }
+            case 'error': {
+              const code = event.code === 'rate_limit_exceeded' ? 'rate_limited' : 'provider_error';
+              throw new OpenAIStreamFailureError(code, event.message);
+            }
+            default:
+              break;
+          }
+        }
+
+        // The stream ended without any of the terminal cases above handling it (`return`ing).
+        clearTimeout(timer);
+        if (requestController.signal.aborted) {
+          if (requestController.signal.reason === TIMEOUT_REASON) {
+            yield { type: 'error', code: 'timeout', message: `OpenAI request timed out after ${this.timeoutMs}ms` };
+          }
+          // Otherwise: the caller's own AbortSignal fired — stop quietly, same contract as
+          // MockAIProvider.
+          return;
+        }
+        yield {
+          type: 'error',
+          code: 'provider_error',
+          message: 'OpenAI stream ended unexpectedly without a completion event.',
+        };
+        return;
+      } catch (err) {
+        clearTimeout(timer);
+
+        if (requestController.signal.aborted) {
+          if (requestController.signal.reason === TIMEOUT_REASON) {
+            yield { type: 'error', code: 'timeout', message: `OpenAI request timed out after ${this.timeoutMs}ms` };
+          }
+          return;
+        }
+
+        const isRateLimited =
+          err instanceof OpenAI.RateLimitError || (err instanceof OpenAIStreamFailureError && err.code === 'rate_limited');
+        const isTransient =
+          isRateLimited || err instanceof OpenAI.APIConnectionError || err instanceof OpenAI.InternalServerError;
+
+        if (isTransient && !deltaEmitted) {
+          const baseDelay = RETRY_BASE_DELAYS_MS[attempt];
+          if (baseDelay !== undefined) {
+            attempt += 1;
+            const jitterMs = baseDelay * JITTER_RATIO * this.random();
+            await this.sleep(baseDelay + jitterMs, signal);
+            if (signal?.aborted) {
+              return;
+            }
+            continue;
+          }
+        }
+
+        yield {
+          type: 'error',
+          code: err instanceof OpenAIStreamFailureError ? err.code : isRateLimited ? 'rate_limited' : 'provider_error',
+          message: err instanceof Error ? err.message : 'Unknown OpenAI provider error.',
+        };
+        return;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onCallerAbort);
+      }
+    }
+  }
+}

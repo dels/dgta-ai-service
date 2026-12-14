@@ -80,6 +80,12 @@ class InMemoryAdapter {
 
   // eslint-disable-next-line @typescript-eslint/require-await
   async consume(id: string): Promise<void> {
+    // `Date.now()` here is the IdP's OWN internal bookkeeping (an epoch
+    // timestamp this adapter writes into oidc-provider's storage format),
+    // not "the current time" as this app's own business logic — the
+    // project-wide injected-`Clock` rule (CLAUDE.md / Global Constraints)
+    // governs `apps/api/src` only; this is a test-only mock of a third
+    // party's storage contract.
     const payload = this.store.get(this.key(id));
     if (payload) {
       payload['consumed'] = Math.floor(Date.now() / 1000);
@@ -253,6 +259,20 @@ export async function startMockOidcProvider(
       keys: ['mock-oidc-provider-test-cookie-secret'],
     },
     adapter: createInMemoryAdapterFactory(),
+    // Explicit (rather than omitted): the library's own defaults are fine
+    // for this short-lived, per-test provider, but leaving any of these
+    // unset makes it print a `console.info` "NOTICE" on first use of each
+    // one ("default ttl.X function called, you SHOULD change it...") —
+    // this project's test output must stay free of unsolicited console
+    // noise (see CLAUDE.md), so the defaults are simply restated here
+    // explicitly instead of relying on the library's own fallback.
+    ttl: {
+      AccessToken: 60 * 60,
+      IdToken: 60 * 60,
+      Interaction: 60 * 60,
+      Session: 14 * 24 * 60 * 60,
+      Grant: 14 * 24 * 60 * 60,
+    },
   });
 
   const koaCallback = provider.callback();

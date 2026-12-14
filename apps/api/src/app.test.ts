@@ -83,4 +83,19 @@ describe('createApp', () => {
     expect(res.status).toBe(503);
     expect(res.headers['content-type']).toContain('application/problem+json');
   });
+
+  it('throws immediately when env.authMode is "oidc" but no oidcStrategy was provided', () => {
+    // A misconfiguration, not an intentional mode: silently booting without
+    // OIDC routes would make them 404 exactly like magic-link mode, hiding
+    // the fact that AUTH_MODE=oidc was actually requested — see
+    // oidcStrategy.test.ts/routes.test.ts for the cases where one IS
+    // provided.
+    expect(() =>
+      createApp({
+        env: testEnv({ AUTH_MODE: 'oidc' }),
+        clock: new ManualClock(new Date()),
+        prisma: fakePrisma(),
+      }),
+    ).toThrow(/oidcStrategy/);
+  });
 });

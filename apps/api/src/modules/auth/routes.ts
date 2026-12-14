@@ -10,7 +10,7 @@ import { ProblemDetailsError } from '../../lib/errors.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
 import { CSRF_COOKIE_NAME, SESSION_COOKIE_NAME } from '../../middleware/session.js';
 import type { MagicLinkStrategy } from './magicLinkStrategy.js';
-import type { OidcStrategy } from './oidcStrategy.js';
+import { OidcLoginRejectedError, type OidcStrategy } from './oidcStrategy.js';
 import {
   decodeOidcStateCookie,
   encodeOidcStateCookie,
@@ -277,7 +277,27 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
           // bar.
           res.redirect(303, env.appUrl);
         })
-        .catch(next);
+        .catch((err: unknown) => {
+          // `OidcLoginRejectedError` is the client's fault (a tampered/
+          // invalid/expired authorization response, a disabled account, an
+          // email collision — see its doc comment in oidcStrategy.ts) —
+          // mapped to 401, the same status magic-link's `/verify` uses for
+          // its equivalent "invalid, expired, or already used" case.
+          // Anything else (the IdP unreachable, the database down) is a
+          // genuine unexpected failure and goes through `next(err)` as
+          // usual, landing as a real 500 via `problemDetailsMiddleware`.
+          if (err instanceof OidcLoginRejectedError) {
+            next(
+              new ProblemDetailsError({
+                status: 401,
+                title: 'Unauthorized',
+                detail: 'This login attempt is invalid, expired, or was rejected.',
+              }),
+            );
+            return;
+          }
+          next(err);
+        });
     });
   }
 

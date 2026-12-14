@@ -28,6 +28,21 @@ export interface MinimalLogger {
 
 const noopLogger: MinimalLogger = { error: () => undefined };
 
+/**
+ * Thrown for any OIDC login attempt that must be REJECTED as the client's
+ * fault — a tampered/invalid/expired authorization response (bad `state`/
+ * `nonce`/PKCE `code_verifier`, a token-exchange failure, a missing ID
+ * token/email claim), a disabled local account, or an email collision with
+ * a different existing account — as distinct from an unexpected
+ * infrastructure failure (the IdP unreachable, the database down), which is
+ * left to bubble up unwrapped and is treated as a genuine 500 by the route
+ * handler (see routes.ts's `/oidc/callback`, which maps only this specific
+ * error type to 401 — mirroring `MagicLinkStrategy.verify()` returning
+ * `null` for "invalid, expired, or already used", mapped to a generic 401
+ * there too, deliberately never disclosing which specific reason applied).
+ */
+export class OidcLoginRejectedError extends Error {}
+
 /** Scope requested on every authorization request — `email` so the ID token/userinfo carries the claim this strategy needs to create/find a local `User`. */
 const OIDC_SCOPE = 'openid email';
 
@@ -107,6 +122,29 @@ export class OidcStrategy implements AuthStrategy {
     return this.config;
   }
 
+  /**
+   * The issuer value as the discovery document itself reports it (via
+   * `serverMetadata().issuer`), NOT the raw `oidcConfig.issuer` string this
+   * strategy was constructed with. These can differ in exactly one way that
+   * matters: a trailing slash. `new URL('https://idp.example.com').href`
+   * (what `init()` passes to `discovery()`) and oidc-provider's own
+   * `this.issuer` field are both stored/compared WITHOUT a trailing slash,
+   * but nothing stops an admin from entering `OIDC_ISSUER=https://idp.
+   * example.com/` in `.env`. `oauth4webapi`'s `validateAuthResponse` (which
+   * `authorizationCodeGrant` calls) compares the authorization response's
+   * `iss` parameter against `as.issuer` with strict `!==`, no normalization
+   * — if this method used the raw configured string for the `iss` param
+   * below and it carried a trailing slash the real discovery document
+   * doesn't, EVERY login would fail with "unexpected iss response parameter
+   * value", even though discovery itself succeeded. Using the
+   * already-normalized, already-matching value discovery actually returned
+   * avoids that entirely. Verified with a dedicated test using
+   * `issuer: mockIdp.issuerUrl + '/'`.
+   */
+  private get issuer(): string {
+    return this.discoveredConfig.serverMetadata().issuer;
+  }
+
   async buildAuthorizationUrl(): Promise<{
     url: string;
     state: string;
@@ -157,37 +195,60 @@ export class OidcStrategy implements AuthStrategy {
     // (RFC 9207) — `openid-client` then REQUIRES the authorization
     // response to carry a matching `iss`, or it throws
     // `response parameter "iss" (issuer) missing` before even checking
-    // `state`. It is supplied from this strategy's own pinned
-    // `oidcConfig.issuer`, not from request input: each `OidcStrategy`
-    // instance is bound to exactly one trusted issuer at construction time
-    // (there is no multi-issuer routing for one instance to be confused
-    // about), so this carries the same mix-up-attack protection RFC 9207's
-    // check exists for, without needing to extend this method's public
-    // parameter list for a value this strategy already knows.
+    // `state`. It is supplied from this strategy's own pinned, *normalized*
+    // issuer (the `this.issuer` getter — see its doc comment for why that's
+    // not simply `this.oidcConfig.issuer`), not from request input: each
+    // `OidcStrategy` instance is bound to exactly one trusted issuer at
+    // construction time (there is no multi-issuer routing for one instance
+    // to be confused about), so this carries the same mix-up-attack
+    // protection RFC 9207's check exists for, without needing to extend
+    // this method's public parameter list for a value this strategy
+    // already knows.
     const currentUrl = new URL(this.oidcConfig.redirectUri);
     currentUrl.searchParams.set('code', params.code);
     currentUrl.searchParams.set('state', params.state);
-    currentUrl.searchParams.set('iss', this.oidcConfig.issuer);
+    currentUrl.searchParams.set('iss', this.issuer);
 
     // `expectedState`/`expectedNonce` checks below are `openid-client`'s own
     // — it compares `currentUrl`'s `state` against `checks.expectedState`
     // (throwing on any mismatch, including the deliberately-tampered-state
     // test case) and validates the ID token's `nonce` against
-    // `checks.expectedNonce`. The ID token's signature, `iss`, `aud`, and
-    // `exp`/`iat` are ALSO validated automatically by this same call
-    // (confirmed from `oauth4webapi`'s `processAuthorizationCodeResponse`/
-    // `validateAuthResponse`, which `openid-client` 6.9.1 wraps) — none of
-    // that is re-implemented here.
-    const tokens = await client.authorizationCodeGrant(config, currentUrl, {
-      pkceCodeVerifier: params.codeVerifier,
-      expectedState: params.expectedState,
-      expectedNonce: params.nonce,
-      idTokenExpected: true,
-    });
+    // `checks.expectedNonce`. `iss`/`aud`/`exp`/`iat` claim presence,
+    // type, and value are ALSO validated automatically by this same call
+    // (confirmed directly in `oauth4webapi`'s `validateJwt`/
+    // `validateIdTokenClaims`, which `openid-client` 6.9.1 wraps) — none of
+    // that claim validation is re-implemented here. The ID token's
+    // cryptographic *signature* is deliberately NOT verified by default,
+    // however (confirmed from the same source, plus `openid-client`'s own
+    // `enableNonRepudiationChecks` jsdoc) — a code-flow ID token obtained
+    // directly from the token endpoint over TLS relies on that TLS channel
+    // to authenticate the issuer instead (OIDC Core 1.0 §3.1.3.7 explicitly
+    // permits this), rather than on a signature check. This strategy does
+    // not call `enableNonRepudiationChecks`, matching that default; in
+    // production this trust model only holds if `OIDC_ISSUER` is `https://`
+    // (already required in production by `env.ts`).
+    //
+    // Any failure during this exchange (a bad state/nonce/PKCE verifier, an
+    // invalid/expired/already-consumed code, a rejected `iss`, a malformed
+    // token response, …) is the CLIENT's fault, not a server bug — wrapped
+    // as `OidcLoginRejectedError` so the route handler can map it to a 401,
+    // the same way `MagicLinkStrategy.verify()`'s "invalid/expired" case is
+    // a 401 rather than a 500.
+    let tokens;
+    try {
+      tokens = await client.authorizationCodeGrant(config, currentUrl, {
+        pkceCodeVerifier: params.codeVerifier,
+        expectedState: params.expectedState,
+        expectedNonce: params.nonce,
+        idTokenExpected: true,
+      });
+    } catch (err) {
+      throw new OidcLoginRejectedError('OIDC authorization code exchange failed', { cause: err });
+    }
 
     const claims = tokens.claims();
     if (!claims) {
-      throw new Error('OIDC callback did not include an ID token');
+      throw new OidcLoginRejectedError('OIDC callback did not include an ID token');
     }
 
     const sub = claims.sub;
@@ -205,14 +266,14 @@ export class OidcStrategy implements AuthStrategy {
     }
 
     if (email === undefined) {
-      throw new Error('OIDC identity provider did not return an email claim for this user');
+      throw new OidcLoginRejectedError('OIDC identity provider did not return an email claim for this user');
     }
 
     return this.upsertUser(sub, normalizeEmail(email));
   }
 
   private async upsertUser(sub: string, email: string): Promise<{ userId: string }> {
-    const provider = providerIdFor(this.oidcConfig.issuer);
+    const provider = providerIdFor(this.issuer);
 
     const existing = await this.prisma.membership.findUnique({
       where: { provider_externalId: { provider, externalId: sub } },
@@ -224,7 +285,7 @@ export class OidcStrategy implements AuthStrategy {
       // disabled member's external identity must not silently regain
       // access just by completing the IdP's login flow again.
       if (existing.user.status !== 'ACTIVE') {
-        throw new Error('This account has been disabled.');
+        throw new OidcLoginRejectedError('This account has been disabled.');
       }
       await this.prisma.user.update({
         where: { id: existing.userId },
@@ -273,7 +334,15 @@ export class OidcStrategy implements AuthStrategy {
           { emailHash: hashToken(email) },
           'OIDC login email collides with an existing local account; rejecting rather than auto-linking',
         );
+        throw new OidcLoginRejectedError(
+          'This email address is already associated with a different account.',
+          { cause: err },
+        );
       }
+
+      // Anything else (a genuine, unexpected database failure) is NOT a
+      // rejected login — bubble it up unwrapped so the route treats it as
+      // a real 500, not a 401.
       throw err;
     }
   }

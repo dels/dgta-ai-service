@@ -444,4 +444,27 @@ describe('OIDC auth routes', () => {
 
     expect(callbackRes.status).toBe(400);
   });
+
+  it('callback whose state parameter does not match the pre-session cookie is rejected (401), with no session cookie set', async () => {
+    const { app, mockIdp } = await oidcAppWith();
+
+    const loginRes = await request(app).get('/api/auth/oidc/login');
+    const authorizationUrl = loginRes.headers['location'] as string;
+    const preSessionCookie = cookieHeaderFrom(setCookieHeaders(loginRes));
+
+    // A real, successfully-completed IdP login — the attack this models is
+    // a callback request whose `state` query param has been tampered with
+    // in transit (or replayed with a mismatched one), not a failure at the
+    // IdP itself.
+    const { code } = await loginAsTestUser(mockIdp.issuerUrl, authorizationUrl);
+
+    const callbackRes = await request(app)
+      .get('/api/auth/oidc/callback')
+      .query({ code, state: 'tampered-state-value' })
+      .set('Cookie', preSessionCookie);
+
+    expect(callbackRes.status).toBe(401);
+    const cookies = setCookieHeaders(callbackRes);
+    expect(cookies.some((c) => c.startsWith('dgta_session='))).toBe(false);
+  });
 });

@@ -1,3 +1,4 @@
+import { randomPKCECodeVerifier } from 'openid-client';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ManualClock } from '../../lib/clock.js';
 import { getTestPrisma, resetTestDb } from '../../test/testPrisma.js';
@@ -129,17 +130,49 @@ describe('OidcStrategy', () => {
     const { url, state, nonce } = await strategy.buildAuthorizationUrl();
     const { code, returnedState } = await loginAsTestUser(mockIdp.issuerUrl, url);
 
+    // Must be a syntactically VALID PKCE code_verifier (RFC 7636: 43-128
+    // characters) that is simply the WRONG one — a too-short/malformed
+    // string would be rejected as malformed before the PKCE comparison
+    // against the authorization request's code_challenge ever runs, which
+    // would make this test pass for the wrong reason.
+    const wrongCodeVerifier = randomPKCECodeVerifier();
+
     await expect(
       strategy.handleCallback({
         code,
         state: returnedState,
         expectedState: state,
         nonce,
-        codeVerifier: 'wrong-code-verifier-wrong-code-verifier-00',
+        codeVerifier: wrongCodeVerifier,
       }),
     ).rejects.toThrow();
 
     expect(await getTestPrisma().user.count()).toBe(0);
+  });
+
+  it('round-trips correctly even when OIDC_ISSUER is configured with a trailing slash', async () => {
+    const trailingSlashStrategy = new OidcStrategy(getTestPrisma(), clock, {
+      issuer: `${mockIdp.issuerUrl}/`,
+      clientId: mockIdp.clientId,
+      clientSecret: mockIdp.clientSecret,
+      redirectUri: mockIdp.redirectUri,
+      allowInsecureRequests: true,
+    });
+    await trailingSlashStrategy.init();
+
+    const { url, state, nonce, codeVerifier } = await trailingSlashStrategy.buildAuthorizationUrl();
+    const { code, returnedState } = await loginAsTestUser(mockIdp.issuerUrl, url);
+
+    const { userId } = await trailingSlashStrategy.handleCallback({
+      code,
+      state: returnedState,
+      expectedState: state,
+      nonce,
+      codeVerifier,
+    });
+
+    const user = await getTestPrisma().user.findUniqueOrThrow({ where: { id: userId } });
+    expect(user.status).toBe('ACTIVE');
   });
 
   it('rejects a repeat login for an external identity whose local user has since been disabled', async () => {

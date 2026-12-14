@@ -87,16 +87,22 @@ export async function getConversationForUser(
  * can never silently rename a conversation that no longer qualifies.
  * Returns `null` (never throws) if the scoped update affected zero rows,
  * mirroring `getConversationForUser`'s non-enumeration contract.
+ *
+ * `updatedAt` is set explicitly from `clock.now()` rather than relying on
+ * the schema's `@updatedAt` (which reads the real system clock regardless
+ * of any `ManualClock` a test injects) — same clock-discipline convention
+ * as `createConversation`/`softDeleteConversation`.
  */
 export async function renameConversation(
   prisma: PrismaClient,
+  clock: Clock,
   userId: string,
   conversationId: string,
   title: string,
 ): Promise<Conversation | null> {
   const result = await prisma.conversation.updateMany({
     where: { id: conversationId, userId, status: 'ACTIVE' },
-    data: { title },
+    data: { title, updatedAt: clock.now() },
   });
   if (result.count !== 1) {
     return null;
@@ -116,9 +122,10 @@ export async function softDeleteConversation(
   userId: string,
   conversationId: string,
 ): Promise<Conversation | null> {
+  const now = clock.now();
   const result = await prisma.conversation.updateMany({
     where: { id: conversationId, userId, status: 'ACTIVE' },
-    data: { status: 'DELETED', deletedAt: clock.now() },
+    data: { status: 'DELETED', deletedAt: now, updatedAt: now },
   });
   if (result.count !== 1) {
     return null;

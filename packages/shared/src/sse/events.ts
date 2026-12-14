@@ -21,7 +21,7 @@ export const SseEventSchema = z.discriminatedUnion('type', [
     data: z.object({
       citation: z.object({
         title: z.string(),
-        url: z.url().optional(),
+        url: z.string().optional(),
         snippet: z.string().optional(),
       }),
     }),

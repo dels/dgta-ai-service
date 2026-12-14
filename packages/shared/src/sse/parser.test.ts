@@ -74,6 +74,21 @@ describe('SseStreamParser', () => {
     expect(() => parser.push('event: message.delta\ndata: {"wrongField":1}\n\n')).toThrow();
   });
 
+  it('throws on a complete frame whose data line is malformed JSON', () => {
+    const parser = new SseStreamParser();
+    expect(() => parser.push('event: message.delta\ndata: {not json\n\n')).toThrow();
+  });
+
+  it('throws on a complete frame that has an event line but no data line', () => {
+    const parser = new SseStreamParser();
+    expect(() => parser.push('event: message.delta\n\n')).toThrow();
+  });
+
+  it('throws on a complete frame that has a data line but no event line', () => {
+    const parser = new SseStreamParser();
+    expect(() => parser.push('data: {"delta":"a"}\n\n')).toThrow();
+  });
+
   it('recovers after a bad frame: a subsequent valid frame still parses', () => {
     const parser = new SseStreamParser();
     expect(() => parser.push('event: message.delta\ndata: {"wrongField":1}\n\n')).toThrow();

@@ -46,12 +46,16 @@ export class SseStreamParser {
       }
     }
 
-    if (eventType === undefined || dataLine === undefined) {
-      // No event/data pair in this frame (e.g. a pure heartbeat) — nothing to emit.
+    if (eventType === undefined && dataLine === undefined) {
+      // Neither an event: nor a data: line in this frame (e.g. a pure heartbeat/comment
+      // frame) — nothing to emit, and nothing to validate.
       return undefined;
     }
 
-    const rawData: unknown = JSON.parse(dataLine);
+    // A frame with only one of the two lines is malformed, not absent — let schema
+    // validation reject it (a missing `type` or a missing/invalid `data` both fail
+    // SseEventSchema.parse) rather than silently dropping it.
+    const rawData: unknown = dataLine === undefined ? undefined : JSON.parse(dataLine);
     return SseEventSchema.parse({ type: eventType, data: rawData });
   }
 }

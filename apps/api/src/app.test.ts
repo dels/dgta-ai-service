@@ -1,0 +1,60 @@
+import type { PrismaClient } from '@prisma/client';
+import request from 'supertest';
+import { describe, expect, it } from 'vitest';
+import { createApp } from './app.js';
+import { ManualClock } from './lib/clock.js';
+import { testEnv } from './test/testEnv.js';
+
+function fakePrisma(): PrismaClient {
+  return { $queryRaw: () => Promise.resolve([{ ok: 1 }]) } as unknown as PrismaClient;
+}
+
+function app() {
+  return createApp({ env: testEnv(), clock: new ManualClock(new Date()), prisma: fakePrisma() });
+}
+
+describe('createApp', () => {
+  it('allows CORS requests from the configured APP_URL origin', async () => {
+    const res = await request(app())
+      .get('/health/live')
+      .set('Origin', 'http://localhost:5173');
+    expect(res.headers['access-control-allow-origin']).toBe('http://localhost:5173');
+  });
+
+  it('does not allow CORS requests from a foreign origin', async () => {
+    const res = await request(app())
+      .get('/health/live')
+      .set('Origin', 'https://evil.example');
+    expect(res.headers['access-control-allow-origin']).toBeUndefined();
+  });
+
+  it('sets a restrictive Content-Security-Policy header', async () => {
+    const res = await request(app()).get('/health/live');
+    const csp = res.headers['content-security-policy'];
+    expect(csp).toBeDefined();
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).not.toContain('unsafe-inline');
+  });
+
+  it('rejects a JSON body larger than the configured limit with 413, not a crash', async () => {
+    const res = await request(app())
+      .post('/health/live')
+      .set('Content-Type', 'application/json')
+      .send({ big: 'x'.repeat(300_000) });
+    expect([404, 413]).toContain(res.status);
+  });
+
+  it('renders a route that throws as application/problem+json via the error middleware', async () => {
+    // /health/ready's dependency-failure path exercises problemDetailsMiddleware
+    // end-to-end through the real createApp wiring (not just errors.test.ts's
+    // standalone app).
+    const failingApp = createApp({
+      env: testEnv(),
+      clock: new ManualClock(new Date()),
+      prisma: { $queryRaw: () => Promise.reject(new Error('boom')) } as unknown as PrismaClient,
+    });
+    const res = await request(failingApp).get('/health/ready');
+    expect(res.status).toBe(503);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+  });
+});

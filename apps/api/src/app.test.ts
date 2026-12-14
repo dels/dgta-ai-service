@@ -33,17 +33,26 @@ describe('createApp', () => {
     const csp = res.headers['content-security-policy'];
     expect(csp).toBeDefined();
     expect(csp).toContain("default-src 'self'");
-    // style-src allows exactly three things: 'self', and two specific
-    // SHA-256 hashes for the only two <style>-element injections observed
-    // in a real browser against the real built SPA (sonner's <Toaster> and
-    // Radix UI's ScrollArea scrollbar-hiding rule) — see this file's own
-    // app.ts comment for the full evidence. Deliberately NOT 'unsafe-inline'
-    // (broader than necessary) — assert its absence explicitly so a future
-    // change can't silently widen this back to a blanket allowance.
-    expect(csp).toContain(
+    // style-src allows exactly `'self'` plus four specific SHA-256 hashes,
+    // one per <style>-element injection observed in a real browser against
+    // the real built SPA (sonner's <Toaster>, Radix UI's ScrollArea
+    // scrollbar-hiding rule, and react-remove-scroll-bar's body-scroll-lock
+    // compensation style, added in Task 13's second fix round) — see this
+    // file's own app.ts comment for the full evidence, including the one
+    // hash's OS-dependent-content caveat. Deliberately NOT 'unsafe-inline'
+    // (broader than necessary). Extracts the full style-src directive value
+    // and asserts it exactly (not a substring check) — a `toContain` check
+    // here would pass even if a future change silently widened or narrowed
+    // the hash list, which is exactly what this test exists to catch.
+    const styleSrcDirective = csp
+      ?.split(';')
+      .map((directive: string) => directive.trim())
+      .find((directive: string) => directive.startsWith('style-src'));
+    expect(styleSrcDirective).toBe(
       "style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' " +
         "'sha256-StEaX+se6YS7pqjzrzMIA0KaX9zF/8zAhvQXZAe5epY=' " +
-        "'sha256-vGQdhYJbTuF+M8iCn1IZCHpdkiICocWHDq4qnQF4Rjw='",
+        "'sha256-vGQdhYJbTuF+M8iCn1IZCHpdkiICocWHDq4qnQF4Rjw=' " +
+        "'sha256-nzTgYzXYDNe6BAHiiI7NNlfK8n/auuOAhh2t92YvuXo='",
     );
     expect(csp).toContain("script-src 'self'");
     expect(csp).not.toContain("script-src 'self' 'unsafe-inline'");

@@ -23,6 +23,10 @@ export default defineConfig({
     // have nothing to do with the SSE parsing logic under test there.
     environment: 'jsdom',
     setupFiles: ['./src/test/setupTests.ts'],
-    exclude: ['**/node_modules/**', '**/dist/**'],
+    // `e2e/**` holds Playwright specs (`test()` from `@playwright/test`, a
+    // different test runner's global) — without this exclude, Vitest's
+    // default `**/*.spec.ts` include pattern would also collect
+    // `e2e/chat.spec.ts` and fail the unit suite on a global it never set up.
+    exclude: ['**/node_modules/**', '**/dist/**', 'e2e/**'],
   },
 });

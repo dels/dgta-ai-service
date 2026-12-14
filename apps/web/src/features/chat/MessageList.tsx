@@ -50,6 +50,7 @@ function Bubble({ message }: { message: DisplayMessage }) {
         <AvatarFallback>{isUser ? 'Du' : 'KI'}</AvatarFallback>
       </Avatar>
       <div
+        data-testid={isUser ? undefined : 'assistant-message'}
         className={`max-w-[80%] rounded-2xl px-4 py-2 text-sm ${
           isUser ? 'bg-primary text-primary-foreground' : 'bg-muted text-foreground'
         }`}

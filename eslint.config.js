@@ -66,7 +66,12 @@ module.exports = [
     },
   },
   {
-    files: ['apps/web/vite.config.ts', 'apps/web/vitest.config.ts', 'apps/web/playwright.config.ts'],
+    files: [
+      'apps/web/vite.config.ts',
+      'apps/web/vitest.config.ts',
+      'apps/web/playwright.config.ts',
+      'apps/web/e2e/**/*.ts',
+    ],
     plugins: { '@typescript-eslint': plugin },
     languageOptions: {
       parser,

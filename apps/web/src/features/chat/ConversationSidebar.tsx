@@ -74,7 +74,7 @@ export function ConversationSidebar({ selectedConversationId, onSelect }: Conver
   };
 
   return (
-    <div className="bg-sidebar flex h-full w-72 shrink-0 flex-col border-r">
+    <div data-testid="conversation-sidebar" className="bg-sidebar flex h-full w-72 shrink-0 flex-col border-r">
       <div className="p-2">
         <Button type="button" className="w-full justify-start" variant="outline" onClick={() => onSelect(null)}>
           <PlusIcon /> Neuer Chat

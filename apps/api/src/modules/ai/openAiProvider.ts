@@ -295,8 +295,10 @@ export class OpenAIProvider implements AIProvider {
               // the parsed JSON ever reaches this switch as a `{ type: 'error', ... }` data
               // item. This branch is only reachable for an unnamed data frame that is
               // neither of those two wire forms (e.g. `data: {"type":"error",...}` with no
-              // `.error` key and no `event:` line) — a shape the shipped types allow but
-              // real OpenAI servers were not observed sending.
+              // `.error` key and no `event:` line) — a shape the shipped types allow for, but
+              // which wire form(s) a live OpenAI server actually emits was not verified here
+              // (only the SDK's handling of each form was read/tested) — kept as
+              // defense-in-depth either way.
               throw new OpenAIStreamFailureError(classifyErrorCode(event.code), event.message);
             }
             default:

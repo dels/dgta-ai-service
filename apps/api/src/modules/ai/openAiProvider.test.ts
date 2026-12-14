@@ -100,7 +100,7 @@ function sseResponse(frames: unknown[]): Response {
 function hangingSseResponse(frames: unknown[], init: RequestInit, onAbort?: () => void): Response {
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
-      for (const frame of frames) controller.enqueue(sseFrame(frame));
+      for (const frame of frames) controller.enqueue(toFrameBytes(frame));
       init.signal?.addEventListener('abort', () => onAbort?.(), { once: true });
     },
   });
@@ -143,10 +143,12 @@ function pendingThenAbortRejects(init: RequestInit): Promise<Response> {
   });
 }
 
-/** Emits each frame separated by a real `gapMs` delay, then `[DONE]` and closes. Used to
- * prove the inactivity timeout resets per received item rather than bounding the whole
- * attempt: with `gapMs` well under `timeoutMs` but `frames.length * gapMs` well over it,
- * a whole-attempt timeout would fail this where a correct inactivity timeout succeeds. */
+/** Emits each frame separated by a `gapMs` `setTimeout` delay, then `[DONE]` and closes —
+ * real time unless the calling test is running under `vi.useFakeTimers()` (as the
+ * inactivity-reset test below is), in which case the delay is virtual. Used to prove the
+ * inactivity timeout resets per received item rather than bounding the whole attempt: with
+ * `gapMs` well under `timeoutMs` but `frames.length * gapMs` well over it, a whole-attempt
+ * timeout would fail this where a correct inactivity timeout succeeds. */
 function sseResponseWithDelays(frames: unknown[], gapMs: number): Response {
   const body = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -751,17 +753,18 @@ describe('OpenAIProvider', () => {
   });
 
   describe('top-level stream-error retry classification (named `event: error` SSE line)', () => {
-    // A real OpenAI server sends a top-level stream error as a *named* SSE `event: error`
-    // line (confirmed by reading the installed SDK's own `core/streaming.ts`,
+    // The installed SDK's own generic SSE decoder (`core/streaming.ts`,
     // `Stream.fromSSEResponse`'s 'legacy' branch — the only mode the Responses API's
     // `create()` ever uses, since nothing in `resources/responses/responses.ts` sets
-    // `__streamMode`). That decoder intercepts the frame *before* its JSON payload ever
-    // reaches this module's own translation switch, and throws a bare `OpenAI.APIError`
-    // directly (not via `.generate()`, so it is never upgraded to `RateLimitError`) — the
-    // two tests below prove `openAiProvider.ts`'s `catch` block classifies that bare
-    // `APIError` using its embedded `.code` anyway, instead of always treating it as
-    // non-retryable. `namedSseFrame` (unlike the plain `sseFrame` used everywhere else in
-    // this file) is what lets these fixtures write the real `event: error` wire form.
+    // `__streamMode`) intercepts a top-level stream error delivered as a *named* SSE
+    // `event: error` line (confirmed by reading that source — which wire form(s) a live
+    // OpenAI server actually sends was not verified here), and does so *before* the frame's
+    // JSON payload ever reaches this module's own translation switch, throwing a bare
+    // `OpenAI.APIError` directly (not via `.generate()`, so it is never upgraded to
+    // `RateLimitError`) — the two tests below prove `openAiProvider.ts`'s `catch` block
+    // classifies that bare `APIError` using its embedded `.code` anyway, instead of always
+    // treating it as non-retryable. `namedSseFrame` (unlike the plain `sseFrame` used
+    // everywhere else in this file) is what lets these fixtures write that wire form.
 
     it('retries a named `event: error` SSE frame with a rate-limit code, the same as an HTTP 429, when no delta has been emitted yet', async () => {
       const errorPayload = {

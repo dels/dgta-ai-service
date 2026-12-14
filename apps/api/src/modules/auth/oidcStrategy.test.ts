@@ -22,8 +22,8 @@ let clock: ManualClock;
 
 beforeEach(async () => {
   await resetTestDb();
-  mockIdp = await startMockOidcProvider();
   clock = new ManualClock(new Date('2026-01-01T00:00:00Z'));
+  mockIdp = await startMockOidcProvider(undefined, clock);
   strategy = new OidcStrategy(getTestPrisma(), clock, {
     issuer: mockIdp.issuerUrl,
     clientId: mockIdp.clientId,

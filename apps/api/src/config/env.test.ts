@@ -91,6 +91,56 @@ describe('loadEnv', () => {
     expect(env.authMode).toBe('oidc');
   });
 
+  it('rejects a non-https:// OIDC_ISSUER in production', () => {
+    try {
+      loadEnv({
+        ...baseEnv,
+        NODE_ENV: 'production',
+        APP_URL: 'https://ki.dgta.example',
+        SESSION_SECRET: 'b'.repeat(64),
+        AUTH_MODE: 'oidc',
+        OIDC_ISSUER: 'http://idp.dgta.example',
+        OIDC_CLIENT_ID: 'client-id',
+        OIDC_CLIENT_SECRET: 'client-secret',
+      });
+      expect.unreachable('loadEnv should have thrown');
+    } catch (error) {
+      expect(error).toBeInstanceOf(EnvValidationError);
+      const issues = (error as EnvValidationError).issues;
+      expect(
+        issues.some(
+          (issue) =>
+            issue.path.join('.') === 'OIDC_ISSUER' &&
+            issue.message === 'OIDC_ISSUER must use https:// in production',
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it('allows a plain http:// OIDC_ISSUER outside production (development)', () => {
+    const env = loadEnv({
+      ...baseEnv,
+      NODE_ENV: 'development',
+      AUTH_MODE: 'oidc',
+      OIDC_ISSUER: 'http://localhost:4000',
+      OIDC_CLIENT_ID: 'client-id',
+      OIDC_CLIENT_SECRET: 'client-secret',
+    });
+    expect(env.oidcIssuer).toBe('http://localhost:4000');
+  });
+
+  it('allows a plain http:// OIDC_ISSUER outside production (test, e.g. the mock IdP fixture)', () => {
+    const env = loadEnv({
+      ...baseEnv,
+      NODE_ENV: 'test',
+      AUTH_MODE: 'oidc',
+      OIDC_ISSUER: 'http://127.0.0.1:54321',
+      OIDC_CLIENT_ID: 'client-id',
+      OIDC_CLIENT_SECRET: 'client-secret',
+    });
+    expect(env.oidcIssuer).toBe('http://127.0.0.1:54321');
+  });
+
   it('rejects a non-numeric PORT', () => {
     expect(() => loadEnv({ ...baseEnv, PORT: 'abc' })).toThrow(
       EnvValidationError,

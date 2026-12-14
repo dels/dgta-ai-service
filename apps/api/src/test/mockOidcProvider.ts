@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { generateKeyPairSync } from 'node:crypto';
 import Provider from 'oidc-provider';
+import type { Clock } from '../lib/clock.js';
 
 /**
  * Test-only, fully in-process OpenID Connect identity provider (`oidc-provider`
@@ -30,7 +31,8 @@ interface MockOidcProviderHandle {
  * implementing the same documented `Adapter` contract (`upsert`/`find`/
  * `findByUid`/`findByUserCode`/`consume`/`destroy`/`revokeByGrantId`) is
  * supplied explicitly instead. Scoped to one `Map` per provider instance —
- * each test's `startMockOidcProvider()` call gets its own, isolated storage.
+ * each test's `startMockOidcProvider(redirectUri, clock)` call gets its own,
+ * isolated storage.
  */
 class InMemoryAdapter {
   private readonly store = new Map<string, Record<string, unknown>>();
@@ -38,7 +40,10 @@ class InMemoryAdapter {
   private readonly byUserCode = new Map<string, string>();
   private readonly byGrantId = new Map<string, Set<string>>();
 
-  constructor(private readonly model: string) {}
+  constructor(
+    private readonly model: string,
+    private readonly now: () => number,
+  ) {}
 
   private key(id: string): string {
     return `${this.model}:${id}`;
@@ -80,15 +85,18 @@ class InMemoryAdapter {
 
   // eslint-disable-next-line @typescript-eslint/require-await
   async consume(id: string): Promise<void> {
-    // `Date.now()` here is the IdP's OWN internal bookkeeping (an epoch
-    // timestamp this adapter writes into oidc-provider's storage format),
-    // not "the current time" as this app's own business logic — the
-    // project-wide injected-`Clock` rule (CLAUDE.md / Global Constraints)
-    // governs `apps/api/src` only; this is a test-only mock of a third
-    // party's storage contract.
+    // This epoch timestamp is the IdP's OWN internal bookkeeping (a field
+    // this adapter writes into oidc-provider's storage format purely to
+    // satisfy its `Adapter` contract — no test assertion ever reads it),
+    // not "the current time" as this app's own business logic would use
+    // it. Still, the project-wide Global Constraint bans a direct
+    // `Date.now()`/`new Date()` call anywhere in `apps/api/src` outside
+    // `lib/clock.ts`, with no carve-out for inert fields — so `now` is
+    // injected (see `startMockOidcProvider`'s `clock` parameter) rather
+    // than read directly here.
     const payload = this.store.get(this.key(id));
     if (payload) {
-      payload['consumed'] = Math.floor(Date.now() / 1000);
+      payload['consumed'] = Math.floor(this.now() / 1000);
     }
   }
 
@@ -109,12 +117,12 @@ class InMemoryAdapter {
   }
 }
 
-function createInMemoryAdapterFactory(): (model: string) => InMemoryAdapter {
+function createInMemoryAdapterFactory(now: () => number): (model: string) => InMemoryAdapter {
   const instances = new Map<string, InMemoryAdapter>();
   return (model: string) => {
     let instance = instances.get(model);
     if (!instance) {
-      instance = new InMemoryAdapter(model);
+      instance = new InMemoryAdapter(model, now);
       instances.set(model, instance);
     }
     return instance;
@@ -198,6 +206,14 @@ async function handleInteraction(
 
 export async function startMockOidcProvider(
   redirectUri = 'http://localhost:3000/api/auth/oidc/callback',
+  // Required, no `SystemClock`/real-wall-clock default: this project's
+  // Global Constraint ("never rely on a real clock in tests") applies to
+  // every test, not just this app's own business logic — only used for the
+  // in-memory adapter's inert `consumed` bookkeeping field (see
+  // `InMemoryAdapter.consume()` above), but it still must come from the
+  // same injected `Clock` (typically the test's own `ManualClock`) the rest
+  // of that test uses, never a fresh real-time source.
+  clock: Clock,
 ): Promise<MockOidcProviderHandle> {
   const clientId = 'test-client';
   const clientSecret = 'test-client-secret';
@@ -258,7 +274,7 @@ export async function startMockOidcProvider(
     cookies: {
       keys: ['mock-oidc-provider-test-cookie-secret'],
     },
-    adapter: createInMemoryAdapterFactory(),
+    adapter: createInMemoryAdapterFactory(() => clock.now().getTime()),
     // Explicit (rather than omitted): the library's own defaults are fine
     // for this short-lived, per-test provider, but leaving any of these
     // unset makes it print a `console.info` "NOTICE" on first use of each

@@ -92,7 +92,7 @@ afterEach(async () => {
  * `mockIdpsToStop`/`afterEach` above.
  */
 async function oidcAppWith(clock: ManualClock = new ManualClock(new Date('2026-01-01T00:00:00Z'))) {
-  const mockIdp = await startMockOidcProvider('http://localhost:5173/api/auth/oidc/callback');
+  const mockIdp = await startMockOidcProvider('http://localhost:5173/api/auth/oidc/callback', clock);
   mockIdpsToStop.push(mockIdp);
 
   const strategy = new OidcStrategy(getTestPrisma(), clock, {

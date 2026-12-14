@@ -13,11 +13,15 @@ export interface OidcStrategyConfig {
   /**
    * Lets the test-only mock IdP (always `http://127.0.0.1:<port>`) be
    * discovered without `openid-client`'s default HTTPS-only restriction.
-   * Explicit, never inferred from the issuer URL's scheme, so a
-   * misconfigured production `http://` issuer fails loudly (via
-   * `openid-client` itself refusing the insecure request) instead of
-   * silently being allowed through. A real `env.OIDC_ISSUER` must be
-   * `https://` in production; this flag should never be `true` there.
+   * Explicit, never inferred from the issuer URL's scheme, so this is only
+   * ever set for the mock IdP in tests. A non-`https://` `env.OIDC_ISSUER`
+   * is rejected outright at startup in production by `env.ts`'s
+   * production-only `superRefine` check (`OIDC_ISSUER must use https://
+   * in production`) — that is the actual, admin-friendly enforcement
+   * point. `openid-client`'s own `oauth4webapi` dependency also throws if
+   * an insecure request is attempted without this flag, but that is a
+   * secondary, library-internal backstop, not where the real protection
+   * lives. This flag should never be `true` in production.
    */
   allowInsecureRequests?: boolean;
 }
@@ -226,7 +230,9 @@ export class OidcStrategy implements AuthStrategy {
     // permits this), rather than on a signature check. This strategy does
     // not call `enableNonRepudiationChecks`, matching that default; in
     // production this trust model only holds if `OIDC_ISSUER` is `https://`
-    // (already required in production by `env.ts`).
+    // — enforced at startup by `env.ts`'s production-only `superRefine`
+    // check (see `OidcStrategyConfig.allowInsecureRequests`'s doc comment
+    // above for why this is the actual enforcement point, not this file).
     //
     // Any failure during this exchange (a bad state/nonce/PKCE verifier, an
     // invalid/expired/already-consumed code, a rejected `iss`, a malformed

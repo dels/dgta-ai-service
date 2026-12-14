@@ -105,6 +105,24 @@ const envSchema = z
           }
         },
       );
+
+      // A plain `z.url()` (see `optionalUrl()` above) accepts any scheme, so
+      // this is the one place that actually rejects a non-HTTPS issuer in
+      // production — nothing else in this schema does. Only checked once
+      // OIDC_ISSUER is confirmed present (the loop above already reports a
+      // missing value) so this file emits one clear, admin-friendly issue
+      // per problem instead of two overlapping ones for the same field.
+      // Parsed via `URL.protocol` (WHATWG parsing, matching what
+      // `oauth4webapi` itself does internally) rather than a raw
+      // `startsWith('https://')` string check, so e.g. `HTTPS://...` isn't
+      // wrongly rejected. `z.url()` already guarantees this parses.
+      if (value.OIDC_ISSUER && new URL(value.OIDC_ISSUER).protocol !== 'https:') {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['OIDC_ISSUER'],
+          message: 'OIDC_ISSUER must use https:// in production',
+        });
+      }
     }
   });
 
@@ -115,8 +133,9 @@ const envSchema = z
  *
  * Throws {@link EnvValidationError} on any missing/invalid field, or on a
  * production-only cross-field rule violation (short/missing
- * `SESSION_SECRET`, `OPENAI_STORE` not `false`, or an incomplete OIDC
- * configuration while `AUTH_MODE=oidc`).
+ * `SESSION_SECRET`, `OPENAI_STORE` not `false`, an incomplete OIDC
+ * configuration while `AUTH_MODE=oidc`, or an `OIDC_ISSUER` that isn't
+ * `https://` while `AUTH_MODE=oidc`).
  */
 export function loadEnv(rawEnv: NodeJS.ProcessEnv) {
   const result = envSchema.safeParse(rawEnv);

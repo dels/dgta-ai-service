@@ -11,11 +11,15 @@ import type { AIProvider, AIRequest, AIStreamEvent } from './aiProvider.js';
 const RETRY_BASE_DELAYS_MS = [500, 1500];
 const JITTER_RATIO = 0.2;
 
-/** Default per-attempt inactivity timeout: aborts and maps to a `timeout` error if no new
- * stream data (not even a single SSE frame) arrives within this window of starting the
- * attempt. A long legitimate answer keeps resetting nothing here — this is a single
- * request-lifetime timeout, not an idle-between-chunks timeout; Task 11 may want to make
- * this per-assistant-configurable. */
+/** Default inactivity timeout: aborts and maps to a `timeout` error if no new data at all
+ * (not even a single SSE frame, including the initial connect/headers phase) arrives
+ * within this window. The timer is reset every time a new stream item is received (see
+ * `streamResponse`'s manual iterator loop below) — a long legitimate answer that keeps
+ * producing output steadily never trips this, and a slow *consumer* (e.g. Task 12's SSE
+ * route applying backpressure) can't spuriously trip it either, since the timer only runs
+ * while actually awaiting the next item from OpenAI, not while this generator is
+ * suspended at a `yield` waiting for its own caller. Task 11 may want to make this
+ * per-assistant-configurable. */
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 /** Sentinel distinguishing "we aborted because our own timeout fired" from "the caller's
@@ -42,7 +46,8 @@ export interface OpenAIProviderOptions {
   /** Injection point for a stubbed HTTP layer in tests — see openAiProvider.test.ts. Never
    * omit this in a test; omitting it falls back to the real global `fetch`. */
   fetch?: typeof fetch;
-  /** Per-attempt request timeout in ms (see DEFAULT_TIMEOUT_MS doc above). */
+  /** Inactivity timeout in ms, reset on every received stream item (see DEFAULT_TIMEOUT_MS
+   * doc above). */
   timeoutMs?: number;
   /** Injectable delay function for retry backoff — real `setTimeout` by default. Tests can
    * inject a fast/fake one to avoid slowing the suite down with real waits. */
@@ -182,20 +187,35 @@ export class OpenAIProvider implements AIProvider {
       const requestController = new AbortController();
       const onCallerAbort = () => requestController.abort(signal?.reason);
       signal?.addEventListener('abort', onCallerAbort, { once: true });
-      const timer = setTimeout(() => requestController.abort(TIMEOUT_REASON), this.timeoutMs);
+      // Armed/disarmed below around every point this attempt is waiting on OpenAI (the
+      // initial connect, and then each individual stream item) — see DEFAULT_TIMEOUT_MS's
+      // doc comment for why it's reset per-item rather than bounding the whole attempt.
+      let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(
+        () => requestController.abort(TIMEOUT_REASON),
+        this.timeoutMs,
+      );
 
       try {
         const stream = await this.client.responses.create(body, { signal: requestController.signal });
-        // NOTE: the timer stays armed for the full duration of this attempt — it is a
-        // whole-attempt timeout (connect + stream body), not just a connect timeout. It's
-        // only cleared in `finally`, once this attempt reaches a terminal outcome.
+        clearTimeout(timer);
+        timer = undefined;
 
         if (!startedEmitted) {
           yield { type: 'started' };
           startedEmitted = true;
         }
 
-        for await (const event of stream) {
+        const iterator = stream[Symbol.asyncIterator]();
+        for (;;) {
+          timer = setTimeout(() => requestController.abort(TIMEOUT_REASON), this.timeoutMs);
+          const result = await iterator.next();
+          clearTimeout(timer);
+          timer = undefined;
+          if (result.done) {
+            break;
+          }
+          const event = result.value;
+
           switch (event.type) {
             case 'response.output_text.delta': {
               deltaEmitted = true;
@@ -234,7 +254,6 @@ export class OpenAIProvider implements AIProvider {
         }
 
         // The stream ended without any of the terminal cases above handling it (`return`ing).
-        clearTimeout(timer);
         if (requestController.signal.aborted) {
           if (requestController.signal.reason === TIMEOUT_REASON) {
             yield { type: 'error', code: 'timeout', message: `OpenAI request timed out after ${this.timeoutMs}ms` };
@@ -250,12 +269,12 @@ export class OpenAIProvider implements AIProvider {
         };
         return;
       } catch (err) {
-        clearTimeout(timer);
-
         if (requestController.signal.aborted) {
           if (requestController.signal.reason === TIMEOUT_REASON) {
             yield { type: 'error', code: 'timeout', message: `OpenAI request timed out after ${this.timeoutMs}ms` };
           }
+          // Otherwise: the caller's own AbortSignal fired (possibly mid-connect, before
+          // `started` was ever yielded) — stop quietly, no error event.
           return;
         }
 
@@ -285,6 +304,14 @@ export class OpenAIProvider implements AIProvider {
         return;
       } finally {
         clearTimeout(timer);
+        // Guards against a resource leak when the *consumer* of this generator stops
+        // pulling early (e.g. `break`s out of a `for await` over `streamResponse(...)`, or
+        // calls the returned async iterator's `.return()`) while we're suspended at a
+        // `yield` with the underlying OpenAI request still open — most importantly right
+        // after `yield { type: 'started' }`, before the manual iterator loop above has even
+        // started, where nothing else in this method would otherwise abort the request.
+        // A no-op if the request has already reached a terminal state.
+        requestController.abort();
         signal?.removeEventListener('abort', onCallerAbort);
       }
     }

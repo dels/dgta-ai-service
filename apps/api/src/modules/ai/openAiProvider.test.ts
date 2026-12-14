@@ -103,6 +103,39 @@ function sseResponseThenNetworkError(frames: unknown[]): Response {
   return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
 }
 
+/** Never resolves on its own — simulates a stalled connect/headers phase (the fetch call
+ * itself never settles). Only resolves/rejects once `init.signal` fires, same as a real
+ * `fetch()` call would when its signal aborts. Used to exercise the header-phase (as
+ * opposed to body-phase) timeout and abort branches, which a response that resolves
+ * immediately can never reach. */
+function pendingThenAbortRejects(init: RequestInit): Promise<Response> {
+  return new Promise((_resolve, reject) => {
+    init.signal?.addEventListener(
+      'abort',
+      () => reject(new DOMException('The operation was aborted.', 'AbortError')),
+      { once: true },
+    );
+  });
+}
+
+/** Emits each frame separated by a real `gapMs` delay, then `[DONE]` and closes. Used to
+ * prove the inactivity timeout resets per received item rather than bounding the whole
+ * attempt: with `gapMs` well under `timeoutMs` but `frames.length * gapMs` well over it,
+ * a whole-attempt timeout would fail this where a correct inactivity timeout succeeds. */
+function sseResponseWithDelays(frames: unknown[], gapMs: number): Response {
+  const body = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      for (const frame of frames) {
+        await new Promise((resolve) => setTimeout(resolve, gapMs));
+        controller.enqueue(sseFrame(frame));
+      }
+      controller.enqueue(doneFrame());
+      controller.close();
+    },
+  });
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
 function jsonErrorResponse(status: number, error: Record<string, unknown>): Response {
   return new Response(JSON.stringify({ error }), {
     status,
@@ -282,7 +315,14 @@ describe('OpenAIProvider', () => {
     expect(sleep).toHaveBeenCalledTimes(1);
   });
 
-  it('does not retry once a delta has already been yielded, even for an otherwise-transient failure', async () => {
+  it('surfaces a mid-stream network drop (a plain connection error, not an OpenAI.APIConnectionError) as provider_error without retrying', async () => {
+    // NOTE: this is a plain `Error` thrown by the fake body's ReadableStream, which the SDK
+    // re-throws unchanged — it is never classified as `OpenAI.APIConnectionError` (that
+    // class wraps the SDK's *own* fetch-level failures specifically), so this case is
+    // non-retried regardless of whether a delta was already emitted. The dedicated
+    // "does not retry ... once a delta has already been yielded" test below is the one
+    // that actually exercises the `!deltaEmitted` guard, using a failure type that WOULD
+    // otherwise be retried.
     const { fakeFetch, calls } = createFakeFetch([() => sseResponseThenNetworkError([deltaFrame('Teil')])]);
     const sleep = vi.fn<(ms: number, signal?: AbortSignal) => Promise<void>>();
     const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch, sleep });
@@ -292,6 +332,43 @@ describe('OpenAIProvider', () => {
     expect(events.some(isDelta)).toBe(true);
     expect(events.at(-1)).toMatchObject({ type: 'error', code: 'provider_error' });
     expect(calls).toHaveLength(1); // no retry attempted
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('does not retry a rate-limited (otherwise-retryable) failure once a delta has already been yielded', async () => {
+    // Uses a failure kind (`response.failed` with a `rate_limit_exceeded` code) that the
+    // "retries a stream-level response.failed ..." test below proves IS retried when no
+    // delta has been emitted yet — so this test genuinely exercises the `!deltaEmitted`
+    // guard: if that guard were ever removed, this test would observe a second fetch call,
+    // a `sleep` call, and a final `completed` event instead of the asserted outcome.
+    const { fakeFetch, calls } = createFakeFetch([
+      () =>
+        sseResponse([
+          deltaFrame('Teil'),
+          {
+            type: 'response.failed',
+            sequence_number: 3,
+            response: {
+              id: 'resp_failed',
+              object: 'response',
+              error: { code: 'rate_limit_exceeded', message: 'Rate limit exceeded mid-stream.' },
+            },
+          },
+        ]),
+      () => sseResponse([deltaFrame('would-not-be-reached'), completedFrame({ outputText: 'would-not-be-reached' })]),
+    ]);
+    const sleep = vi.fn<(ms: number, signal?: AbortSignal) => Promise<void>>();
+    const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch, sleep });
+
+    const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
+
+    expect(events.some(isDelta)).toBe(true);
+    expect(events.at(-1)).toEqual({
+      type: 'error',
+      code: 'rate_limited',
+      message: 'Rate limit exceeded mid-stream.',
+    });
+    expect(calls).toHaveLength(1); // no retry attempted — a delta had already been yielded
     expect(sleep).not.toHaveBeenCalled();
   });
 
@@ -320,6 +397,92 @@ describe('OpenAIProvider', () => {
     }
     expect(calls).toHaveLength(1);
   }, 2_000);
+
+  it('maps a timeout during the connect/headers phase (before any stream ever opens) to a "timeout" error with no preceding "started"', async () => {
+    // Real timer, same deliberate exception to Clock-discipline as the body-phase timeout
+    // test above. This exercises the `catch` block's timeout branch specifically — the
+    // body-phase test above exercises the "loop ended without a terminal event" branch —
+    // since `pendingThenAbortRejects` never resolves to a Response at all, so
+    // `client.responses.create(...)` itself rejects rather than the `for` loop timing out
+    // while reading an already-open stream.
+    const REAL_SHORT_TIMEOUT_MS = 50;
+    const { fakeFetch, calls } = createFakeFetch([pendingThenAbortRejects]);
+    const provider = new OpenAIProvider({
+      apiKey: 'test-key',
+      baseURL: FAKE_BASE_URL,
+      fetch: fakeFetch,
+      timeoutMs: REAL_SHORT_TIMEOUT_MS,
+    });
+
+    const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
+
+    // No "started" — the connection never actually opened, so there is nothing yet to
+    // call "started". Consumers (Task 11/12) must handle a bare `error` with no preceding
+    // `started` event.
+    expect(events).toHaveLength(1);
+    const [errorEvent] = events;
+    expect(errorEvent?.type).toBe('error');
+    if (errorEvent?.type === 'error') {
+      expect(errorEvent.code).toBe('timeout');
+    }
+    expect(calls).toHaveLength(1);
+  }, 2_000);
+
+  it('a caller abort during the connect/headers phase stops quietly with no events at all', async () => {
+    const { fakeFetch, calls } = createFakeFetch([pendingThenAbortRejects]);
+    const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch });
+    const controller = new AbortController();
+    const iterator = provider.streamResponse(SAMPLE_REQUEST, controller.signal)[Symbol.asyncIterator]();
+
+    const pendingNext = iterator.next();
+    // Let the microtask queue advance far enough for the generator to actually reach and
+    // invoke the fake fetch (which then hangs, awaiting abort) before we abort — aborting
+    // synchronously here would instead hit the earlier `if (signal?.aborted) return;`
+    // guard at the very top of `streamResponse`, which is a different (also-tested) case.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(calls).toHaveLength(1);
+
+    controller.abort();
+    const result = await pendingNext;
+
+    expect(result.done).toBe(true); // no "started" was ever yielded, and no error event either
+  });
+
+  it('resets the inactivity timeout on every received stream item, rather than bounding the whole attempt', async () => {
+    // 10 frames spaced 15ms apart (150ms total) against a 100ms timeoutMs: a whole-attempt
+    // timeout would fail this; a correct per-item-reset inactivity timeout completes it,
+    // since no single gap between items ever approaches 100ms.
+    const expectedContent = Array.from({ length: 9 }, (_, i) => `${i}`).join('');
+    const frames: unknown[] = Array.from({ length: 9 }, (_, i) => deltaFrame(`${i}`));
+    frames.push(completedFrame({ outputText: expectedContent, outputTokens: 9 }));
+    const { fakeFetch, calls } = createFakeFetch([() => sseResponseWithDelays(frames, 15)]);
+    const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch, timeoutMs: 100 });
+
+    const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
+
+    expect(events.at(-1)).toMatchObject({ type: 'completed', content: expectedContent });
+    expect(calls).toHaveLength(1);
+  }, 5_000);
+
+  it('aborts the underlying request if the consumer stops pulling right after "started" (early return/break, no AbortSignal involved)', async () => {
+    // Regression test: `streamResponse`'s per-attempt AbortController must be aborted in a
+    // `finally` reached by the consumer's own early exit, not only by an explicit
+    // caller-supplied AbortSignal firing — otherwise a client disconnect mid-"started"
+    // (e.g. Task 12's SSE route) would leak the open OpenAI connection indefinitely.
+    let observedAbort = false;
+    const { fakeFetch, calls } = createFakeFetch([
+      (init) => hangingSseResponse([], init, () => (observedAbort = true)),
+    ]);
+    const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch });
+    const iterator = provider.streamResponse(SAMPLE_REQUEST)[Symbol.asyncIterator]();
+
+    const first = await iterator.next();
+    expect(first.value).toEqual({ type: 'started' });
+    await iterator.return?.();
+
+    expect(observedAbort).toBe(true);
+    expect(calls).toHaveLength(1);
+  });
 
   it('passes store: false on every request, including retries, even if modelParameters tries to override it', async () => {
     const rateLimitBody = { message: 'Rate limit exceeded', type: 'rate_limit_exceeded', code: 'rate_limit_exceeded' };

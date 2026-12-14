@@ -26,10 +26,18 @@ const DEFAULT_TIMEOUT_MS = 30_000;
  * AbortSignal fired" when both ultimately abort the same per-attempt AbortController. */
 const TIMEOUT_REASON = Symbol('openai-provider-timeout');
 
-/** Internal-only: lets a terminal *stream-level* failure (`response.failed`, or a
- * top-level `error` SSE item — as opposed to an HTTP-level thrown `APIError`, e.g. a 429
- * before any stream even starts) flow through the exact same retry-eligibility decision
- * in the `catch` block below, instead of duplicating that decision at each call site. */
+/** Internal-only: lets a terminal *stream-level* failure flow through the exact same
+ * retry-eligibility decision in the `catch` block below, instead of duplicating that
+ * decision at each call site. Three distinct situations get normalized into this one
+ * type before classification:
+ *  1. A `response.failed` stream item.
+ *  2. An unnamed top-level `error` *data* item (`case 'error'` below) — a defense-in-depth
+ *     branch: see its own comment for why real OpenAI servers very likely never take this
+ *     path (the installed SDK intercepts both of its real wire forms earlier — see (3)).
+ *  3. A bare `OpenAI.APIError` that the installed SDK's own generic SSE decoder throws
+ *     directly (not via `APIError.generate()`) for a named `event: error` SSE line, or for
+ *     an unnamed data frame whose JSON payload has a top-level `.error` key — see the
+ *     `catch` block below for where this is recognized and normalized. */
 class OpenAIStreamFailureError extends Error {
   constructor(
     readonly code: 'rate_limited' | 'provider_error',
@@ -37,6 +45,15 @@ class OpenAIStreamFailureError extends Error {
   ) {
     super(message);
   }
+}
+
+/** Maps an OpenAI error `code` string to this module's narrower retry-eligibility
+ * classification. Shared by every path that can surface a terminal OpenAI error code, so
+ * the `'rate_limit_exceeded'` check lives in exactly one place instead of being
+ * duplicated at each call site (`response.failed`, the `case 'error'` data item, and a
+ * bare `OpenAI.APIError` recognized in the `catch` block below). */
+function classifyErrorCode(code: string | null | undefined): 'rate_limited' | 'provider_error' {
+  return code === 'rate_limit_exceeded' ? 'rate_limited' : 'provider_error';
 }
 
 export interface OpenAIProviderOptions {
@@ -55,6 +72,23 @@ export interface OpenAIProviderOptions {
   /** Injectable jitter source (expected range [0, 1)) — tests inject `() => 0` for
    * deterministic backoff assertions. */
   random?: () => number;
+  /** Injectable timer-start function for the inactivity timeout — real global
+   * `setTimeout` by default (looked up at call time inside `defaultSetTimeoutFn`, not
+   * captured at construction, so a test's `vi.useFakeTimers()` takes effect regardless of
+   * call order relative to this constructor). Tests inject a spy wrapping the faked
+   * global so real-wall-clock waits are eliminated, mirroring how `sleep`/`random` are
+   * already injectable for retry backoff. */
+  setTimeoutFn?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  /** Injectable timer-cancel function paired with `setTimeoutFn` above. */
+  clearTimeoutFn?: (handle: ReturnType<typeof setTimeout> | undefined) => void;
+}
+
+function defaultSetTimeoutFn(callback: () => void, ms: number): ReturnType<typeof setTimeout> {
+  return setTimeout(callback, ms);
+}
+
+function defaultClearTimeoutFn(handle: ReturnType<typeof setTimeout> | undefined): void {
+  clearTimeout(handle);
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -156,6 +190,8 @@ export class OpenAIProvider implements AIProvider {
   private readonly timeoutMs: number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly random: () => number;
+  private readonly setTimeoutFn: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  private readonly clearTimeoutFn: (handle: ReturnType<typeof setTimeout> | undefined) => void;
 
   constructor(options: OpenAIProviderOptions) {
     this.client = new OpenAI({
@@ -170,6 +206,8 @@ export class OpenAIProvider implements AIProvider {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.sleep = options.sleep ?? defaultSleep;
     this.random = options.random ?? Math.random;
+    this.setTimeoutFn = options.setTimeoutFn ?? defaultSetTimeoutFn;
+    this.clearTimeoutFn = options.clearTimeoutFn ?? defaultClearTimeoutFn;
   }
 
   async *streamResponse(request: AIRequest, signal?: AbortSignal): AsyncIterable<AIStreamEvent> {
@@ -190,14 +228,14 @@ export class OpenAIProvider implements AIProvider {
       // Armed/disarmed below around every point this attempt is waiting on OpenAI (the
       // initial connect, and then each individual stream item) — see DEFAULT_TIMEOUT_MS's
       // doc comment for why it's reset per-item rather than bounding the whole attempt.
-      let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(
+      let timer: ReturnType<typeof setTimeout> | undefined = this.setTimeoutFn(
         () => requestController.abort(TIMEOUT_REASON),
         this.timeoutMs,
       );
 
       try {
         const stream = await this.client.responses.create(body, { signal: requestController.signal });
-        clearTimeout(timer);
+        this.clearTimeoutFn(timer);
         timer = undefined;
 
         if (!startedEmitted) {
@@ -207,9 +245,9 @@ export class OpenAIProvider implements AIProvider {
 
         const iterator = stream[Symbol.asyncIterator]();
         for (;;) {
-          timer = setTimeout(() => requestController.abort(TIMEOUT_REASON), this.timeoutMs);
+          timer = this.setTimeoutFn(() => requestController.abort(TIMEOUT_REASON), this.timeoutMs);
           const result = await iterator.next();
-          clearTimeout(timer);
+          this.clearTimeoutFn(timer);
           timer = undefined;
           if (result.done) {
             break;
@@ -241,12 +279,25 @@ export class OpenAIProvider implements AIProvider {
               return;
             }
             case 'response.failed': {
-              const code = event.response.error?.code === 'rate_limit_exceeded' ? 'rate_limited' : 'provider_error';
-              throw new OpenAIStreamFailureError(code, event.response.error?.message ?? 'The OpenAI response failed.');
+              throw new OpenAIStreamFailureError(
+                classifyErrorCode(event.response.error?.code),
+                event.response.error?.message ?? 'The OpenAI response failed.',
+              );
             }
             case 'error': {
-              const code = event.code === 'rate_limit_exceeded' ? 'rate_limited' : 'provider_error';
-              throw new OpenAIStreamFailureError(code, event.message);
+              // Defense-in-depth only: confirmed (by reading the installed SDK's own
+              // `core/streaming.ts`, `Stream.fromSSEResponse`'s 'legacy' branch — the only
+              // mode the Responses API's `create()` ever uses, since nothing in
+              // `resources/responses/responses.ts` sets `__streamMode`) that a *named*
+              // `event: error` SSE line, or an unnamed data frame whose JSON payload has a
+              // top-level `.error` key, are both intercepted by the SDK itself and thrown
+              // as a bare `OpenAI.APIError` (handled in the `catch` block below) **before**
+              // the parsed JSON ever reaches this switch as a `{ type: 'error', ... }` data
+              // item. This branch is only reachable for an unnamed data frame that is
+              // neither of those two wire forms (e.g. `data: {"type":"error",...}` with no
+              // `.error` key and no `event:` line) — a shape the shipped types allow but
+              // real OpenAI servers were not observed sending.
+              throw new OpenAIStreamFailureError(classifyErrorCode(event.code), event.message);
             }
             default:
               break;
@@ -268,7 +319,7 @@ export class OpenAIProvider implements AIProvider {
           message: 'OpenAI stream ended unexpectedly without a completion event.',
         };
         return;
-      } catch (err) {
+      } catch (rawErr) {
         if (requestController.signal.aborted) {
           if (requestController.signal.reason === TIMEOUT_REASON) {
             yield { type: 'error', code: 'timeout', message: `OpenAI request timed out after ${this.timeoutMs}ms` };
@@ -277,6 +328,27 @@ export class OpenAIProvider implements AIProvider {
           // `started` was ever yielded) — stop quietly, no error event.
           return;
         }
+
+        // The installed SDK's own generic SSE decoder (`core/streaming.ts`,
+        // `Stream.fromSSEResponse`'s 'legacy' branch) intercepts a named `event: error` SSE
+        // line, or an unnamed data frame whose JSON payload has a top-level `.error` key,
+        // and throws `new APIError(undefined, <embedded payload>, undefined, response.headers)`
+        // directly — NOT via `APIError.generate()` — before our own translation switch
+        // above ever sees it. Because it bypasses `.generate()`, it is never upgraded to
+        // `OpenAI.RateLimitError` even when the embedded code is `'rate_limit_exceeded'`, so
+        // without this normalization it would always be misclassified as non-retryable. Its
+        // constructor already copies the embedded payload's `code` onto `err.code` (and
+        // `status` stays `undefined`, since this direct construction never passes a real
+        // HTTP status) — that lets us recognize exactly this case and tell it apart from a
+        // real HTTP-level `APIError` (`.generate()` always gives those a defined numeric
+        // `status`) or a real `OpenAI.APIConnectionError` (status also `undefined`, but a
+        // distinct subclass, excluded below and handled by its own `isTransient` check).
+        const err =
+          rawErr instanceof OpenAI.APIError &&
+          rawErr.status === undefined &&
+          !(rawErr instanceof OpenAI.APIConnectionError)
+            ? new OpenAIStreamFailureError(classifyErrorCode(rawErr.code), rawErr.message)
+            : rawErr;
 
         const isRateLimited =
           err instanceof OpenAI.RateLimitError || (err instanceof OpenAIStreamFailureError && err.code === 'rate_limited');
@@ -303,7 +375,7 @@ export class OpenAIProvider implements AIProvider {
         };
         return;
       } finally {
-        clearTimeout(timer);
+        this.clearTimeoutFn(timer);
         // Guards against a resource leak when the *consumer* of this generator stops
         // pulling early (e.g. `break`s out of a `for await` over `streamResponse(...)`, or
         // calls the returned async iterator's `.return()`) while we're suspended at a

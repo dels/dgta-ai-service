@@ -38,8 +38,24 @@ function sseFrame(data: unknown): Uint8Array {
   return new TextEncoder().encode(`data: ${JSON.stringify(data)}\n\n`);
 }
 
+/** A frame carrying an explicit named SSE `event:` line ahead of its `data:` line — as
+ * opposed to `sseFrame`, which only ever writes a bare `data:` frame. The installed
+ * `openai` SDK's own generic SSE decoder treats these two wire forms very differently
+ * for `event: error` specifically (see the two new tests below that use this), so a
+ * fixture needs to be able to produce either one explicitly. */
+function namedSseFrame(event: string, data: unknown): Uint8Array {
+  return new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
 function doneFrame(): Uint8Array {
   return new TextEncoder().encode('data: [DONE]\n\n');
+}
+
+/** Frames passed to `sseResponse`/`hangingSseResponse` are usually plain JS values that
+ * still need wrapping into a bare `data:` frame, but a test building a `namedSseFrame(...)`
+ * has already produced the final wire bytes — pass those straight through unchanged. */
+function toFrameBytes(frame: unknown): Uint8Array {
+  return frame instanceof Uint8Array ? frame : sseFrame(frame);
 }
 
 interface CapturedCall {
@@ -71,7 +87,7 @@ function createFakeFetch(responders: FakeResponder[]): { fakeFetch: typeof fetch
 function sseResponse(frames: unknown[]): Response {
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
-      for (const frame of frames) controller.enqueue(sseFrame(frame));
+      for (const frame of frames) controller.enqueue(toFrameBytes(frame));
       controller.enqueue(doneFrame());
       controller.close();
     },
@@ -91,13 +107,22 @@ function hangingSseResponse(frames: unknown[], init: RequestInit, onAbort?: () =
   return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
 }
 
-/** Emits the given frames, then errors the stream shortly after (simulates a mid-stream
- * network drop, as opposed to a clean completion or a clean abort). */
+/** Emits the given frames, then errors the stream (simulates a mid-stream network drop,
+ * as opposed to a clean completion or a clean abort). Pull-based rather than timer-based:
+ * the first `pull()` (triggered by the consumer's first read) synchronously enqueues every
+ * frame, and only the next `pull()` (once those are drained) errors the stream — so there
+ * is no real clock involved, and no race where a `setTimeout`-driven `controller.error()`
+ * could fire before a slow/loaded consumer has actually read the already-enqueued frames. */
 function sseResponseThenNetworkError(frames: unknown[]): Response {
+  let pullCount = 0;
   const body = new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (const frame of frames) controller.enqueue(sseFrame(frame));
-      setTimeout(() => controller.error(new Error('simulated network drop')), 20);
+    pull(controller) {
+      pullCount += 1;
+      if (pullCount === 1) {
+        for (const frame of frames) controller.enqueue(toFrameBytes(frame));
+        return;
+      }
+      controller.error(new Error('simulated network drop'));
     },
   });
   return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -373,61 +398,185 @@ describe('OpenAIProvider', () => {
     expect(sleep).not.toHaveBeenCalled();
   });
 
-  it('maps a request that exceeds the configured timeout to an error event with code "timeout"', async () => {
-    // Deliberate exception to this project's Clock-discipline rule: this is a genuine
-    // async race between a real timer and an AbortController, not "current time"
-    // business logic, so a real (short) timeout constant is used instead of a ManualClock.
-    const REAL_SHORT_TIMEOUT_MS = 50;
-    const { fakeFetch, calls } = createFakeFetch([(init) => hangingSseResponse([], init)]);
-    const provider = new OpenAIProvider({
-      apiKey: 'test-key',
-      baseURL: FAKE_BASE_URL,
-      fetch: fakeFetch,
-      timeoutMs: REAL_SHORT_TIMEOUT_MS,
+  describe('inactivity timeout handling (deterministic fake timers)', () => {
+    // These four tests previously depended on real wall-clock timing (real `setTimeout`
+    // races against real short-millisecond constants), which is more real-clock dependence
+    // than this project's Clock-discipline rule intends to sanction, and created a genuine
+    // flakiness risk under CI load (the inactivity-reset test's 9×15ms-real-gaps-under-a-
+    // 100ms-real-timeout margin was especially tight). Now that `openAiProvider.ts`'s
+    // inactivity-timeout mechanism is injectable (`setTimeoutFn`/`clearTimeoutFn`, mirroring
+    // how `sleep`/`random` are already injectable for retry backoff), every one of them is
+    // converted to `vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }) +
+    // vi.advanceTimersByTimeAsync(...)` — scoped to only `setTimeout`/`clearTimeout` (not a
+    // blanket `vi.useFakeTimers()`) so `queueMicrotask`, `performance.now()`, and the Node
+    // stream/fetch internals the SDK itself relies on stay real and unaffected.
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     });
 
-    const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
-
-    expect(events).toHaveLength(2);
-    expect(events[0]).toEqual({ type: 'started' });
-    const errorEvent = events[1];
-    expect(errorEvent?.type).toBe('error');
-    if (errorEvent?.type === 'error') {
-      expect(errorEvent.code).toBe('timeout');
-      expect(typeof errorEvent.message).toBe('string');
-    }
-    expect(calls).toHaveLength(1);
-  }, 2_000);
-
-  it('maps a timeout during the connect/headers phase (before any stream ever opens) to a "timeout" error with no preceding "started"', async () => {
-    // Real timer, same deliberate exception to Clock-discipline as the body-phase timeout
-    // test above. This exercises the `catch` block's timeout branch specifically — the
-    // body-phase test above exercises the "loop ended without a terminal event" branch —
-    // since `pendingThenAbortRejects` never resolves to a Response at all, so
-    // `client.responses.create(...)` itself rejects rather than the `for` loop timing out
-    // while reading an already-open stream.
-    const REAL_SHORT_TIMEOUT_MS = 50;
-    const { fakeFetch, calls } = createFakeFetch([pendingThenAbortRejects]);
-    const provider = new OpenAIProvider({
-      apiKey: 'test-key',
-      baseURL: FAKE_BASE_URL,
-      fetch: fakeFetch,
-      timeoutMs: REAL_SHORT_TIMEOUT_MS,
+    afterEach(() => {
+      vi.useRealTimers();
     });
 
-    const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
-
-    // No "started" — the connection never actually opened, so there is nothing yet to
-    // call "started". Consumers (Task 11/12) must handle a bare `error` with no preceding
-    // `started` event.
-    expect(events).toHaveLength(1);
-    const [errorEvent] = events;
-    expect(errorEvent?.type).toBe('error');
-    if (errorEvent?.type === 'error') {
-      expect(errorEvent.code).toBe('timeout');
+    function fakeTimerFns(): {
+      setTimeoutFn: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
+      clearTimeoutFn: (handle: ReturnType<typeof setTimeout> | undefined) => void;
+    } {
+      // Wraps the (faked, since `vi.useFakeTimers` replaces the global binding) `setTimeout`/
+      // `clearTimeout` rather than passing them directly, so each test can assert
+      // `openAiProvider.ts` actually went through this injection point instead of a stray
+      // direct call that happened to also hit the faked global.
+      return {
+        setTimeoutFn: vi.fn((callback: () => void, ms: number) => setTimeout(callback, ms)),
+        clearTimeoutFn: vi.fn((handle: ReturnType<typeof setTimeout> | undefined) => clearTimeout(handle)),
+      };
     }
-    expect(calls).toHaveLength(1);
-  }, 2_000);
+
+    it('maps a request that exceeds the configured timeout to an error event with code "timeout"', async () => {
+      const TIMEOUT_MS = 50;
+      const { fakeFetch, calls } = createFakeFetch([(init) => hangingSseResponse([], init)]);
+      const { setTimeoutFn, clearTimeoutFn } = fakeTimerFns();
+      const provider = new OpenAIProvider({
+        apiKey: 'test-key',
+        baseURL: FAKE_BASE_URL,
+        fetch: fakeFetch,
+        timeoutMs: TIMEOUT_MS,
+        setTimeoutFn,
+        clearTimeoutFn,
+      });
+
+      let settled = false;
+      const eventsPromise = collect(provider.streamResponse(SAMPLE_REQUEST));
+      void eventsPromise.then(() => {
+        settled = true;
+      });
+
+      // Proves the clock driving this test is virtual, not real: advancing to just short
+      // of the timeout must not resolve the generator yet.
+      await vi.advanceTimersByTimeAsync(TIMEOUT_MS - 1);
+      expect(settled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const events = await eventsPromise;
+
+      expect(events).toHaveLength(2);
+      expect(events[0]).toEqual({ type: 'started' });
+      const errorEvent = events[1];
+      expect(errorEvent?.type).toBe('error');
+      if (errorEvent?.type === 'error') {
+        expect(errorEvent.code).toBe('timeout');
+        expect(typeof errorEvent.message).toBe('string');
+      }
+      expect(calls).toHaveLength(1);
+      expect(setTimeoutFn).toHaveBeenCalledWith(expect.any(Function), TIMEOUT_MS);
+    });
+
+    it('maps a timeout during the connect/headers phase (before any stream ever opens) to a "timeout" error with no preceding "started"', async () => {
+      // This exercises the `catch` block's timeout branch specifically — the body-phase
+      // test above exercises the "loop ended without a terminal event" branch — since
+      // `pendingThenAbortRejects` never resolves to a Response at all, so
+      // `client.responses.create(...)` itself rejects rather than the `for` loop timing out
+      // while reading an already-open stream.
+      const TIMEOUT_MS = 50;
+      const { fakeFetch, calls } = createFakeFetch([pendingThenAbortRejects]);
+      const { setTimeoutFn, clearTimeoutFn } = fakeTimerFns();
+      const provider = new OpenAIProvider({
+        apiKey: 'test-key',
+        baseURL: FAKE_BASE_URL,
+        fetch: fakeFetch,
+        timeoutMs: TIMEOUT_MS,
+        setTimeoutFn,
+        clearTimeoutFn,
+      });
+
+      let settled = false;
+      const eventsPromise = collect(provider.streamResponse(SAMPLE_REQUEST));
+      void eventsPromise.then(() => {
+        settled = true;
+      });
+
+      await vi.advanceTimersByTimeAsync(TIMEOUT_MS - 1);
+      expect(settled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const events = await eventsPromise;
+
+      // No "started" — the connection never actually opened, so there is nothing yet to
+      // call "started". Consumers (Task 11/12) must handle a bare `error` with no preceding
+      // `started` event.
+      expect(events).toHaveLength(1);
+      const [errorEvent] = events;
+      expect(errorEvent?.type).toBe('error');
+      if (errorEvent?.type === 'error') {
+        expect(errorEvent.code).toBe('timeout');
+      }
+      expect(calls).toHaveLength(1);
+    });
+
+    it('resets the inactivity timeout on every received stream item, rather than bounding the whole attempt', async () => {
+      // 10 frames spaced 15 virtual ms apart (150ms total) against a 100ms timeoutMs: a
+      // whole-attempt timeout would fail this; a correct per-item-reset inactivity timeout
+      // completes it, since no single gap between items ever approaches 100ms. Driving this
+      // via the fake clock (rather than real 15ms waits) removes the CI-flakiness margin
+      // entirely — there is no "tight" margin left to blow under load.
+      const expectedContent = Array.from({ length: 9 }, (_, i) => `${i}`).join('');
+      const frames: unknown[] = Array.from({ length: 9 }, (_, i) => deltaFrame(`${i}`));
+      frames.push(completedFrame({ outputText: expectedContent, outputTokens: 9 }));
+      const { fakeFetch, calls } = createFakeFetch([() => sseResponseWithDelays(frames, 15)]);
+      const { setTimeoutFn, clearTimeoutFn } = fakeTimerFns();
+      const provider = new OpenAIProvider({
+        apiKey: 'test-key',
+        baseURL: FAKE_BASE_URL,
+        fetch: fakeFetch,
+        timeoutMs: 100,
+        setTimeoutFn,
+        clearTimeoutFn,
+      });
+
+      const eventsPromise = collect(provider.streamResponse(SAMPLE_REQUEST));
+      for (let i = 0; i < 10; i += 1) {
+        await vi.advanceTimersByTimeAsync(15);
+      }
+      const events = await eventsPromise;
+
+      expect(events.at(-1)).toMatchObject({ type: 'completed', content: expectedContent });
+      expect(calls).toHaveLength(1);
+    });
+
+    it("does not trip the inactivity timeout just because this generator's own consumer is slow to pull the next event", async () => {
+      // All frames are already buffered and ready the instant the fake fetch responds —
+      // the only delay in this test is how long *we* (the consumer) wait between calling
+      // `iterator.next()`, driven by the fake clock instead of a real 150ms wait. If the
+      // timer were (incorrectly) re-armed right before `yield` rather than right before
+      // `await iterator.next()`, this consumer-side delay alone would trip a 50ms
+      // `timeoutMs` and this test would observe a spurious `timeout` error instead of
+      // `completed`.
+      const { fakeFetch, calls } = createFakeFetch([
+        () => sseResponse([deltaFrame('a'), deltaFrame('b'), completedFrame({ outputText: 'ab', outputTokens: 2 })]),
+      ]);
+      const { setTimeoutFn, clearTimeoutFn } = fakeTimerFns();
+      const provider = new OpenAIProvider({
+        apiKey: 'test-key',
+        baseURL: FAKE_BASE_URL,
+        fetch: fakeFetch,
+        timeoutMs: 50,
+        setTimeoutFn,
+        clearTimeoutFn,
+      });
+      const iterator = provider.streamResponse(SAMPLE_REQUEST)[Symbol.asyncIterator]();
+
+      const events: AIStreamEvent[] = [];
+      let result = await iterator.next();
+      while (!result.done) {
+        events.push(result.value);
+        await vi.advanceTimersByTimeAsync(150); // slow consumer, well over timeoutMs — virtual time only
+        result = await iterator.next();
+      }
+
+      expect(events.at(-1)).toMatchObject({ type: 'completed', content: 'ab' });
+      expect(calls).toHaveLength(1);
+    });
+  });
 
   it('a caller abort during the connect/headers phase stops quietly with no events at all', async () => {
     const { fakeFetch, calls } = createFakeFetch([pendingThenAbortRejects]);
@@ -448,47 +597,6 @@ describe('OpenAIProvider', () => {
 
     expect(result.done).toBe(true); // no "started" was ever yielded, and no error event either
   });
-
-  it('resets the inactivity timeout on every received stream item, rather than bounding the whole attempt', async () => {
-    // 10 frames spaced 15ms apart (150ms total) against a 100ms timeoutMs: a whole-attempt
-    // timeout would fail this; a correct per-item-reset inactivity timeout completes it,
-    // since no single gap between items ever approaches 100ms.
-    const expectedContent = Array.from({ length: 9 }, (_, i) => `${i}`).join('');
-    const frames: unknown[] = Array.from({ length: 9 }, (_, i) => deltaFrame(`${i}`));
-    frames.push(completedFrame({ outputText: expectedContent, outputTokens: 9 }));
-    const { fakeFetch, calls } = createFakeFetch([() => sseResponseWithDelays(frames, 15)]);
-    const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch, timeoutMs: 100 });
-
-    const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
-
-    expect(events.at(-1)).toMatchObject({ type: 'completed', content: expectedContent });
-    expect(calls).toHaveLength(1);
-  }, 5_000);
-
-  it('does not trip the inactivity timeout just because this generator\'s own consumer is slow to pull the next event', async () => {
-    // All frames are already buffered and ready the instant the fake fetch responds — the
-    // only delay in this test is how long *we* (the consumer) wait between calling
-    // `iterator.next()`. If the timer were (incorrectly) re-armed right before `yield`
-    // rather than right before `await iterator.next()`, this consumer-side delay alone
-    // would trip a 50ms timeoutMs and this test would observe a spurious `timeout` error
-    // instead of `completed`.
-    const { fakeFetch, calls } = createFakeFetch([
-      () => sseResponse([deltaFrame('a'), deltaFrame('b'), completedFrame({ outputText: 'ab', outputTokens: 2 })]),
-    ]);
-    const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch, timeoutMs: 50 });
-    const iterator = provider.streamResponse(SAMPLE_REQUEST)[Symbol.asyncIterator]();
-
-    const events: AIStreamEvent[] = [];
-    let result = await iterator.next();
-    while (!result.done) {
-      events.push(result.value);
-      await new Promise((resolve) => setTimeout(resolve, 150)); // slow consumer, well over timeoutMs
-      result = await iterator.next();
-    }
-
-    expect(events.at(-1)).toMatchObject({ type: 'completed', content: 'ab' });
-    expect(calls).toHaveLength(1);
-  }, 5_000);
 
   it('aborts the underlying request if the consumer stops pulling right after "started" (early return/break, no AbortSignal involved)', async () => {
     // Regression test: `streamResponse`'s per-attempt AbortController must be aborted in a
@@ -640,5 +748,124 @@ describe('OpenAIProvider', () => {
     expect(calls).toHaveLength(2);
     expect(sleep).toHaveBeenCalledTimes(1);
     expect(sleep.mock.calls[0]?.[0]).toBe(500);
+  });
+
+  describe('top-level stream-error retry classification (named `event: error` SSE line)', () => {
+    // A real OpenAI server sends a top-level stream error as a *named* SSE `event: error`
+    // line (confirmed by reading the installed SDK's own `core/streaming.ts`,
+    // `Stream.fromSSEResponse`'s 'legacy' branch — the only mode the Responses API's
+    // `create()` ever uses, since nothing in `resources/responses/responses.ts` sets
+    // `__streamMode`). That decoder intercepts the frame *before* its JSON payload ever
+    // reaches this module's own translation switch, and throws a bare `OpenAI.APIError`
+    // directly (not via `.generate()`, so it is never upgraded to `RateLimitError`) — the
+    // two tests below prove `openAiProvider.ts`'s `catch` block classifies that bare
+    // `APIError` using its embedded `.code` anyway, instead of always treating it as
+    // non-retryable. `namedSseFrame` (unlike the plain `sseFrame` used everywhere else in
+    // this file) is what lets these fixtures write the real `event: error` wire form.
+
+    it('retries a named `event: error` SSE frame with a rate-limit code, the same as an HTTP 429, when no delta has been emitted yet', async () => {
+      const errorPayload = {
+        type: 'error',
+        code: 'rate_limit_exceeded',
+        message: 'Rate limit exceeded.',
+        param: null,
+        sequence_number: 1,
+      };
+      const { fakeFetch, calls } = createFakeFetch([
+        () => sseResponse([namedSseFrame('error', errorPayload)]),
+        () => sseResponse([deltaFrame('ok'), completedFrame({ outputText: 'ok', outputTokens: 1 })]),
+      ]);
+      const sleep = vi.fn<(ms: number, signal?: AbortSignal) => Promise<void>>();
+      const setTimeoutFn = vi.fn((cb: () => void, ms: number) => setTimeout(cb, ms));
+      const clearTimeoutFn = vi.fn((handle: ReturnType<typeof setTimeout> | undefined) => clearTimeout(handle));
+      const provider = new OpenAIProvider({
+        apiKey: 'test-key',
+        baseURL: FAKE_BASE_URL,
+        fetch: fakeFetch,
+        sleep,
+        random: () => 0,
+        setTimeoutFn,
+        clearTimeoutFn,
+      });
+
+      const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
+
+      expect(events.filter((e) => e.type === 'started')).toHaveLength(1);
+      expect(events.at(-1)).toMatchObject({ type: 'completed', content: 'ok' });
+      expect(calls).toHaveLength(2); // initial attempt (errors) + 1 retry
+      expect(sleep).toHaveBeenCalledTimes(1);
+      expect(sleep.mock.calls[0]?.[0]).toBe(500);
+      // Proves the production code actually goes through the injected timer functions
+      // (not a stray direct `setTimeout` call this injection point failed to cover).
+      expect(setTimeoutFn).toHaveBeenCalledWith(expect.any(Function), expect.any(Number));
+    });
+
+    it('does not retry a named `event: error` SSE frame once a delta has already been yielded, and surfaces the expected error event', async () => {
+      const errorPayload = {
+        type: 'error',
+        code: 'rate_limit_exceeded',
+        message: 'Rate limit exceeded mid-stream.',
+        param: null,
+        sequence_number: 2,
+      };
+      const { fakeFetch, calls } = createFakeFetch([
+        () => sseResponse([deltaFrame('Teil'), namedSseFrame('error', errorPayload)]),
+        () => sseResponse([deltaFrame('would-not-be-reached'), completedFrame({ outputText: 'would-not-be-reached' })]),
+      ]);
+      const sleep = vi.fn<(ms: number, signal?: AbortSignal) => Promise<void>>();
+      const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch, sleep });
+
+      const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
+
+      expect(events.some(isDelta)).toBe(true);
+      expect(events.at(-1)).toEqual({
+        type: 'error',
+        code: 'rate_limited',
+        message: 'Rate limit exceeded mid-stream.',
+      });
+      expect(calls).toHaveLength(1); // no retry attempted — a delta had already been yielded
+      expect(sleep).not.toHaveBeenCalled();
+    });
+
+    it('retries an unnamed data frame whose JSON payload has a top-level "error" key, the SDK\'s other bare-APIError interception form', async () => {
+      // The same SDK decoder branch also intercepts a frame with NO `event:` line at all,
+      // as long as its parsed JSON has a top-level `.error` key (as opposed to the
+      // `ResponseErrorEvent` shape used above, which is flat — `code`/`message` directly
+      // on the object, no nested `.error`). `sseFrame` (bare `data:`, no `event:` line)
+      // is exactly what's needed to exercise this second wire form.
+      const { fakeFetch, calls } = createFakeFetch([
+        () => sseResponse([{ error: { code: 'rate_limit_exceeded', message: 'Rate limit exceeded.' } }]),
+        () => sseResponse([deltaFrame('ok'), completedFrame({ outputText: 'ok', outputTokens: 1 })]),
+      ]);
+      const sleep = vi.fn<(ms: number, signal?: AbortSignal) => Promise<void>>();
+      const provider = new OpenAIProvider({
+        apiKey: 'test-key',
+        baseURL: FAKE_BASE_URL,
+        fetch: fakeFetch,
+        sleep,
+        random: () => 0,
+      });
+
+      const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
+
+      expect(events.at(-1)).toMatchObject({ type: 'completed', content: 'ok' });
+      expect(calls).toHaveLength(2);
+      expect(sleep).toHaveBeenCalledTimes(1);
+    });
+
+    it('maps a bare, unnamed data frame of type "error" with no top-level "error" key to the expected error event (the case \'error\' switch branch — defense-in-depth for a wire form the SDK does not itself intercept)', async () => {
+      const { fakeFetch, calls } = createFakeFetch([
+        () =>
+          sseResponse([
+            { type: 'error', code: 'server_error', message: 'Unnamed error frame.', param: null, sequence_number: 1 },
+          ]),
+      ]);
+      const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch });
+
+      const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
+
+      expect(events.at(-1)).toEqual({ type: 'error', code: 'provider_error', message: 'Unnamed error frame.' });
+      expect(calls).toHaveLength(1);
+    });
   });
 });

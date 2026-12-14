@@ -16,6 +16,7 @@ import { MagicLinkStrategy } from './modules/auth/magicLinkStrategy.js';
 import type { OidcStrategy } from './modules/auth/oidcStrategy.js';
 import { createAuthRouter } from './modules/auth/routes.js';
 import { SessionService } from './modules/auth/sessionService.js';
+import { createConversationsRouter } from './modules/conversations/routes.js';
 import { createHealthRouter } from './modules/health/routes.js';
 
 /**
@@ -147,6 +148,7 @@ export function createApp(deps: {
     }),
   );
   app.use('/api/assistants', createAssistantsRouter({ prisma }));
+  app.use('/api/conversations', createConversationsRouter({ prisma, clock }));
 
   // Error-handling middleware must be registered last.
   app.use(problemDetailsMiddleware());

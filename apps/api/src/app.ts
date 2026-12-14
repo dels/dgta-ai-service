@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@prisma/client';
+import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
@@ -6,6 +7,13 @@ import type { AppEnv } from './config/env.js';
 import type { Clock } from './lib/clock.js';
 import { problemDetailsMiddleware } from './lib/errors.js';
 import { createHttpLogger, createLogger } from './lib/logger.js';
+import { csrfProtection } from './middleware/csrfProtection.js';
+import { sessionMiddleware } from './middleware/session.js';
+import type { Mailer } from './modules/auth/mailer.js';
+import { SmtpMailer } from './modules/auth/mailer.js';
+import { MagicLinkStrategy } from './modules/auth/magicLinkStrategy.js';
+import { createAuthRouter } from './modules/auth/routes.js';
+import { SessionService } from './modules/auth/sessionService.js';
 import { createHealthRouter } from './modules/health/routes.js';
 
 /**
@@ -14,10 +22,27 @@ import { createHealthRouter } from './modules/health/routes.js';
  * directly. All cross-cutting state (`env`, `clock`, `prisma`) is injected
  * rather than read from module-level singletons, so tests can substitute
  * fakes without touching a real database or a real clock.
+ *
+ * `mailer` (Task 6): optional, defaults to a real `SmtpMailer` built from
+ * `env` when omitted — `server.ts`'s real boot path needs no changes, and
+ * tests that want a fake/captured mailer pass one explicitly (e.g.
+ * `createApp({ env, clock, prisma, mailer: fakeMailer })`). Constructing
+ * `SmtpMailer` does not open a network connection by itself (nodemailer's
+ * transport is lazy), so this stays safe to do unconditionally even in
+ * tests that never send mail.
  */
-export function createApp(deps: { env: AppEnv; clock: Clock; prisma: PrismaClient }): express.Express {
-  const { env, prisma } = deps;
+export function createApp(deps: {
+  env: AppEnv;
+  clock: Clock;
+  prisma: PrismaClient;
+  mailer?: Mailer;
+}): express.Express {
+  const { env, clock, prisma } = deps;
+  const mailer = deps.mailer ?? new SmtpMailer(env);
   const logger = createLogger(env);
+
+  const sessions = new SessionService(prisma, clock);
+  const magicLinkStrategy = new MagicLinkStrategy(prisma, clock, mailer, env.appUrl);
 
   const app = express();
 
@@ -60,10 +85,27 @@ export function createApp(deps: { env: AppEnv; clock: Clock; prisma: PrismaClien
     }),
   );
 
+  app.use(cookieParser());
   app.use(express.json({ limit: '256kb' }));
   app.use(createHttpLogger(logger));
 
   app.use('/health', createHealthRouter({ prisma }));
+
+  // Mounted only under /api: sessionMiddleware does nothing (no DB call)
+  // when no session cookie is present, but /health must stay reachable
+  // with no Prisma dependency at all beyond its own $queryRaw check (see
+  // app.test.ts's fakePrisma, which implements nothing else).
+  app.use('/api', sessionMiddleware({ sessions, prisma }));
+  app.use(
+    '/api',
+    csrfProtection({
+      // Pre-session endpoints: no session cookie can exist yet when a
+      // member first requests or redeems a magic link, so there is no
+      // csrfSecret to check a token against.
+      exemptPaths: ['/auth/magic-link', '/auth/verify'],
+    }),
+  );
+  app.use('/api/auth', createAuthRouter({ prisma, clock, env, magicLinkStrategy, sessions }));
 
   // Error-handling middleware must be registered last.
   app.use(problemDetailsMiddleware());

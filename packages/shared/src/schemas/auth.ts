@@ -6,6 +6,12 @@ export const RequestMagicLinkSchema = z.object({
 
 export type RequestMagicLink = z.infer<typeof RequestMagicLinkSchema>;
 
+export const VerifyMagicLinkSchema = z.object({
+  token: z.string().min(1),
+});
+
+export type VerifyMagicLink = z.infer<typeof VerifyMagicLinkSchema>;
+
 export const MeResponseSchema = z.object({
   id: z.string(),
   email: z.email(),

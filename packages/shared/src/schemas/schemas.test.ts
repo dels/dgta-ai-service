@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ProblemDetailsSchema } from './errors.js';
-import { MeResponseSchema, RequestMagicLinkSchema } from './auth.js';
+import { MeResponseSchema, RequestMagicLinkSchema, VerifyMagicLinkSchema } from './auth.js';
 import { AssistantSummarySchema } from './assistant.js';
 import { CreateConversationSchema, SendMessageSchema } from './conversation.js';
 
@@ -30,6 +30,20 @@ describe('RequestMagicLinkSchema', () => {
 
   it('rejects a non-email string', () => {
     expect(() => RequestMagicLinkSchema.parse({ email: 'not-an-email' })).toThrow();
+  });
+});
+
+describe('VerifyMagicLinkSchema', () => {
+  it('accepts a non-empty token', () => {
+    expect(VerifyMagicLinkSchema.parse({ token: 'abc123' })).toEqual({ token: 'abc123' });
+  });
+
+  it('rejects an empty token', () => {
+    expect(() => VerifyMagicLinkSchema.parse({ token: '' })).toThrow();
+  });
+
+  it('rejects a missing token', () => {
+    expect(() => VerifyMagicLinkSchema.parse({})).toThrow();
   });
 });
 

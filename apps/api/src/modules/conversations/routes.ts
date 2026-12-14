@@ -1,4 +1,4 @@
-import type { Conversation, PrismaClient } from '@prisma/client';
+import type { Conversation, Message, PrismaClient } from '@prisma/client';
 import { CreateConversationSchema, SendMessageSchema } from '@dgta/shared';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -11,6 +11,7 @@ import {
   getConversationForUser,
   InvalidCursorError,
   listConversationsForUser,
+  listMessagesForConversation,
   renameConversation,
   softDeleteConversation,
 } from './service.js';
@@ -60,6 +61,17 @@ function toResponse(conversation: Conversation) {
     createdAt: conversation.createdAt,
     updatedAt: conversation.updatedAt,
     deletedAt: conversation.deletedAt,
+  };
+}
+
+/** Same allow-list discipline as `toResponse` above, for a single `Message` row. */
+function toMessageResponse(message: Message) {
+  return {
+    id: message.id,
+    role: message.role,
+    content: message.content,
+    status: message.status,
+    createdAt: message.createdAt,
   };
 }
 
@@ -126,6 +138,25 @@ export function createConversationsRouter(deps: ConversationsRouterDeps): Router
           return;
         }
         res.status(200).json(toResponse(conversation));
+      })
+      .catch(next);
+  });
+
+  // Added for Task 13 (the web UI): Task 9 shipped no read endpoint for a
+  // conversation's persisted messages, which left `MessageList` with no way
+  // to render history for a reopened conversation — see task-13-report.md's
+  // "deviations" section for the full reasoning. Same ownership discipline
+  // as every other `/:id` route: `getConversationForUser` first, 404 on
+  // `null`, before any other logic.
+  router.get('/:id/messages', (req, res, next) => {
+    getConversationForUser(deps.prisma, req.user!.id, req.params['id'])
+      .then(async (conversation) => {
+        if (!conversation) {
+          next(notFound());
+          return;
+        }
+        const messages = await listMessagesForConversation(deps.prisma, conversation.id);
+        res.status(200).json({ items: messages.map(toMessageResponse) });
       })
       .catch(next);
   });

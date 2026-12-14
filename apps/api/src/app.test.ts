@@ -33,7 +33,16 @@ describe('createApp', () => {
     const csp = res.headers['content-security-policy'];
     expect(csp).toBeDefined();
     expect(csp).toContain("default-src 'self'");
-    expect(csp).not.toContain('unsafe-inline');
+    // style-src is the ONE directive with 'unsafe-inline' — required by
+    // shadcn/Radix UI's runtime-computed floating/portal positioning (see
+    // Task 13's report + this file's own app.ts comment for the real
+    // browser evidence this decision was based on, not a guess).
+    // script-src stays unrelaxed: assert that explicitly, not just that
+    // *a* substring is present, so a future change can't silently widen it.
+    expect(csp).toContain("style-src 'self' 'unsafe-inline'");
+    expect(csp).toContain("script-src 'self'");
+    expect(csp).not.toContain("script-src 'self' 'unsafe-inline'");
+    expect(csp).not.toContain('unsafe-eval');
   });
 
   it('rejects a JSON body larger than the configured 256kb limit with exactly 413, before routing', async () => {

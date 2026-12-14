@@ -1,4 +1,4 @@
-import type { Conversation, Prisma, PrismaClient } from '@prisma/client';
+import type { Conversation, Message, Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import type { Clock } from '../../lib/clock.js';
 import { ProblemDetailsError } from '../../lib/errors.js';
@@ -240,4 +240,31 @@ export async function listConversationsForUser(
   const nextCursor = hasMore && lastItem ? encodeCursor(lastItem) : null;
 
   return { items, nextCursor };
+}
+
+/**
+ * Returns every persisted `Message` for a conversation, oldest first — the
+ * history view Task 13's `MessageList` needs when a member reopens an
+ * existing conversation. The route layer's own `getConversationForUser`
+ * pre-check is the IDOR choke point here (same discipline as every other
+ * `/:id` route in this module); this function trusts `conversationId` is
+ * already confirmed to belong to the caller and does no further `userId`
+ * scoping of its own, since a `Message` has no `userId` column to re-scope
+ * by (only `conversationId`, which is itself the thing already verified).
+ *
+ * Never returns a `SYSTEM`-role row's content to the client — no such row is
+ * ever created by this app today (`streamService.ts` only ever writes
+ * `USER`/`ASSISTANT`), but this is filtered defensively anyway so a future
+ * `SYSTEM` message (e.g. an injected moderation notice) doesn't leak to the
+ * member by accident just because this function wasn't revisited.
+ */
+export async function listMessagesForConversation(
+  prisma: PrismaClient,
+  conversationId: string,
+): Promise<Message[]> {
+  const rows = await prisma.message.findMany({
+    where: { conversationId, role: { in: ['USER', 'ASSISTANT'] } },
+    orderBy: { createdAt: 'asc' },
+  });
+  return rows;
 }

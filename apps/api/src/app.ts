@@ -92,11 +92,30 @@ export function createApp(deps: {
 
   const app = express();
 
-  // `apps/web` doesn't exist yet (Task 13), so there is no built Tailwind
-  // output to check for injected runtime <style> tags. Deliberately leaving
-  // `style-src` at 'self' (no 'unsafe-inline') for now — tighter default,
-  // Task 13 re-checks once the real Vite/Tailwind build output exists and
-  // loosens this only if actually required.
+  // Task 13 revisited this now that apps/web's real Vite/Tailwind build
+  // exists: `style-src 'self'` alone (no `'unsafe-inline'`) was tested
+  // against the actual built SPA (production `vite build` output, served
+  // with this exact CSP header) in a real browser, not guessed. Tailwind
+  // 4's own output is a plain external stylesheet and needs nothing extra.
+  // The break is from shadcn/Radix UI's `Dialog`/`DropdownMenu`/
+  // `ScrollArea` and `sonner`'s notification region: each one computes its
+  // floating/portal position (and `sonner`'s CSS custom properties) at
+  // runtime and writes it via a `style` attribute — there is no static
+  // stylesheet way to express "wherever the trigger element currently is",
+  // and this SPA has no server-rendered-HTML pipeline to inject a
+  // per-request nonce into (Express serves only `/api`, not the built SPA,
+  // in this plan). Confirmed via a real Chrome CSP violation report
+  // (`style-src 'self'` blocked two concrete inline-style writes, both
+  // traced to sonner's notification `<section>` and a Radix-portaled
+  // element) BEFORE this directive was changed, and a clean run (no
+  // style-src violations across Dialog/DropdownMenu/ScrollArea/Toaster)
+  // AFTER adding `'unsafe-inline'` here — see task-13-report.md for the
+  // full before/after evidence. `script-src` stays `'self'` with no
+  // relaxation: the one other CSP console entry seen (a blocked `eval`) is
+  // a library's own try/catch-guarded eval-availability *feature probe*
+  // (confirmed by reading the minified source: `try{return
+  // Function(''),!0}catch{return false}`) that degrades gracefully when
+  // blocked — it needs no `'unsafe-eval'` to function correctly.
   app.use(
     helmet({
       contentSecurityPolicy: {
@@ -104,7 +123,7 @@ export function createApp(deps: {
           defaultSrc: ["'self'"],
           connectSrc: ["'self'"],
           imgSrc: ["'self'", 'data:'],
-          styleSrc: ["'self'"],
+          styleSrc: ["'self'", "'unsafe-inline'"],
         },
       },
     }),

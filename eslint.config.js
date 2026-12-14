@@ -66,6 +66,21 @@ module.exports = [
     },
   },
   {
+    files: ['apps/web/vite.config.ts', 'apps/web/vitest.config.ts', 'apps/web/playwright.config.ts'],
+    plugins: { '@typescript-eslint': plugin },
+    languageOptions: {
+      parser,
+      parserOptions: {
+        project: './apps/web/tsconfig.typecheck.json',
+        tsconfigRootDir: __dirname,
+      },
+    },
+    rules: {
+      ...plugin.configs['recommended'].rules,
+      ...plugin.configs['recommended-type-checked'].rules,
+    },
+  },
+  {
     files: ['packages/shared/src/**/*.ts'],
     plugins: { '@typescript-eslint': plugin },
     languageOptions: {

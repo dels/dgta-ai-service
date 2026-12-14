@@ -302,6 +302,73 @@ describe('conversation ownership', () => {
   });
 });
 
+describe('GET /api/conversations/:id/messages', () => {
+  it('returns persisted messages for a conversation the caller owns, oldest first', async () => {
+    const { app, mailer } = buildApp();
+    await createPublishedAssistant(getTestPrisma(), 'dgta-assistant');
+    const member = await createActiveMemberSession(app, mailer, 'messages-owner@test.local');
+    const conversationId = await createConversationFor(app, member, 'dgta-assistant');
+    await getTestPrisma().message.create({
+      data: { conversationId, role: 'USER', content: 'Hallo', status: 'COMPLETED' },
+    });
+    await getTestPrisma().message.create({
+      data: { conversationId, role: 'ASSISTANT', content: 'Hallo zurück', status: 'COMPLETED' },
+    });
+
+    const res = await request(app)
+      .get(`/api/conversations/${conversationId}/messages`)
+      .set('Cookie', member.cookieHeader);
+
+    expect(res.status).toBe(200);
+    const body = res.body as { items: Array<{ role: string; content: string }> };
+    expect(body.items).toHaveLength(2);
+    expect(body.items[0]?.role).toBe('USER');
+    expect(body.items[0]?.content).toBe('Hallo');
+    expect(body.items[1]?.role).toBe('ASSISTANT');
+    expect(body.items[1]?.content).toBe('Hallo zurück');
+  });
+
+  it("404s for another member's conversation (same IDOR discipline as the other /:id routes)", async () => {
+    const { app, mailer } = buildApp();
+    await createPublishedAssistant(getTestPrisma(), 'dgta-assistant');
+    const owner = await createActiveMemberSession(app, mailer, 'messages-owner2@test.local');
+    const attacker = await createActiveMemberSession(app, mailer, 'messages-attacker@test.local');
+    const conversationId = await createConversationFor(app, owner, 'dgta-assistant');
+
+    const res = await request(app)
+      .get(`/api/conversations/${conversationId}/messages`)
+      .set('Cookie', attacker.cookieHeader);
+
+    expect(res.status).toBe(404);
+    expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
+  });
+
+  it('404s for a soft-deleted conversation, even for its own owner', async () => {
+    const { app, mailer } = buildApp();
+    await createPublishedAssistant(getTestPrisma(), 'dgta-assistant');
+    const owner = await createActiveMemberSession(app, mailer, 'messages-owner3@test.local');
+    const conversationId = await createConversationFor(app, owner, 'dgta-assistant');
+    await request(app)
+      .delete(`/api/conversations/${conversationId}`)
+      .set('Cookie', owner.cookieHeader)
+      .set('X-CSRF-Token', owner.csrfToken);
+
+    const res = await request(app)
+      .get(`/api/conversations/${conversationId}/messages`)
+      .set('Cookie', owner.cookieHeader);
+
+    expect(res.status).toBe(404);
+  });
+
+  it('returns 401 with no session at all', async () => {
+    const { app } = buildApp();
+
+    const res = await request(app).get('/api/conversations/00000000-0000-4000-8000-000000000000/messages');
+
+    expect(res.status).toBe(401);
+  });
+});
+
 describe('PATCH /api/conversations/:id', () => {
   it('renames a conversation the caller owns', async () => {
     const { app, mailer } = buildApp();

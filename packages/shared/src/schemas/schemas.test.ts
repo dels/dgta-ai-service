@@ -2,7 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { ProblemDetailsSchema } from './errors.js';
 import { MeResponseSchema, RequestMagicLinkSchema, VerifyMagicLinkSchema } from './auth.js';
 import { AssistantSummarySchema } from './assistant.js';
-import { CreateConversationSchema, SendMessageSchema } from './conversation.js';
+import {
+  ConversationListResponseSchema,
+  ConversationSchema,
+  CreateConversationSchema,
+  MessageListResponseSchema,
+  MessageSchema,
+  SendMessageSchema,
+} from './conversation.js';
 
 describe('ProblemDetailsSchema', () => {
   it('accepts the minimal required shape', () => {
@@ -140,5 +147,64 @@ describe('SendMessageSchema', () => {
   it('omits history when not provided', () => {
     const parsed = SendMessageSchema.parse({ content: 'hi', idempotencyKey });
     expect(parsed.history).toBeUndefined();
+  });
+});
+
+describe('ConversationSchema', () => {
+  const conversation = {
+    id: 'c1',
+    assistantId: 'a1',
+    assistantVersionId: 'v1',
+    title: null as string | null,
+    isTemporary: false,
+    status: 'ACTIVE' as const,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    deletedAt: null as string | null,
+  };
+
+  it('accepts a conversation with a null title and deletedAt', () => {
+    expect(ConversationSchema.parse(conversation)).toEqual(conversation);
+  });
+
+  it('accepts a DELETED conversation with a populated title and deletedAt', () => {
+    const deleted = { ...conversation, title: 'Mein Chat', status: 'DELETED' as const, deletedAt: conversation.createdAt };
+    expect(ConversationSchema.parse(deleted)).toEqual(deleted);
+  });
+
+  it('rejects a status outside the enum', () => {
+    expect(() => ConversationSchema.parse({ ...conversation, status: 'ARCHIVED' })).toThrow();
+  });
+});
+
+describe('ConversationListResponseSchema', () => {
+  it('accepts an empty page with a null nextCursor', () => {
+    expect(ConversationListResponseSchema.parse({ items: [], nextCursor: null })).toEqual({
+      items: [],
+      nextCursor: null,
+    });
+  });
+
+  it('rejects an item that is missing a required field', () => {
+    expect(() => ConversationListResponseSchema.parse({ items: [{ id: 'c1' }], nextCursor: null })).toThrow();
+  });
+});
+
+describe('MessageSchema', () => {
+  it('accepts a USER message', () => {
+    const message = { id: 'm1', role: 'USER' as const, content: 'Hallo', status: 'COMPLETED' as const, createdAt: '2026-01-01T00:00:00.000Z' };
+    expect(MessageSchema.parse(message)).toEqual(message);
+  });
+
+  it('rejects a role outside the enum (e.g. SYSTEM, which the API never returns)', () => {
+    expect(() =>
+      MessageSchema.parse({ id: 'm1', role: 'SYSTEM', content: 'x', status: 'COMPLETED', createdAt: '2026-01-01T00:00:00.000Z' }),
+    ).toThrow();
+  });
+});
+
+describe('MessageListResponseSchema', () => {
+  it('accepts an empty items array', () => {
+    expect(MessageListResponseSchema.parse({ items: [] })).toEqual({ items: [] });
   });
 });

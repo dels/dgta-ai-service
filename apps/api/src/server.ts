@@ -48,13 +48,25 @@ const clock = new SystemClock();
 
 const app = createApp({ env, clock, prisma });
 
-const server = app.listen(env.port, () => {
+// Express 5's app.listen(port, callback) wraps `callback` with `once()` and
+// registers it as *both* the 'listening' handler and the 'error' handler
+// (see express/lib/application.js: `server.once('error', done)`, same
+// `done` passed to `.listen()`). So this same callback fires on a genuine
+// bind failure too, with the error as its first argument — it must check
+// for that explicitly, or it logs a false "listening" on failure (confirmed
+// empirically: a bind failure still printed "HTTP server listening", and
+// the process then exited 0 on the next SIGTERM, which a process manager
+// would read as a clean shutdown, not a failed boot).
+const server = app.listen(env.port, (err) => {
+  if (err) {
+    return;
+  }
   logger.info({ port: env.port }, 'HTTP server listening');
 });
 
-// Express 5's app.listen() callback above fires unconditionally, not only
-// on a successful bind (see listenErrorHandling.ts) — a real bind failure
-// (e.g. EADDRINUSE) surfaces separately as an 'error' event.
+// Covers the same bind failure (the callback above only returns early and
+// logs nothing further) plus any later runtime 'error' event on the server
+// that Express's own once-wrapped listener would otherwise leave unhandled.
 attachListenErrorHandler({ server, logger, exit: (code) => process.exit(code) });
 
 const { shutdown } = createGracefulShutdown({

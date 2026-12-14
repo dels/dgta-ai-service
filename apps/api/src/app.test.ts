@@ -39,15 +39,35 @@ describe('createApp', () => {
   it('rejects a JSON body larger than the configured 256kb limit with exactly 413, before routing', async () => {
     // POST to a path with no registered route handler on purpose: express.json()
     // runs before routing, so an oversized body on *any* path must still be
-    // rejected with 413 rather than falling through to a 404 — a weaker
-    // assertion (accepting either 404 or 413) would pass even if the
-    // `limit: '256kb'` option were silently dropped from app.ts.
+    // rejected with 413 rather than falling through to a 404.
+    //
+    // 300_000 chars (~300kb) exceeds both the configured 256kb limit AND
+    // express.json()'s own default (100kb) — a strict `413` assertion alone
+    // does not pin the *configured* 256kb value, since it would still pass
+    // even if `limit: '256kb'` were deleted entirely (falling back to the
+    // 100kb default would still reject a 300kb body with 413). The next
+    // test below closes that gap with a body sized specifically between the
+    // two limits.
     const res = await request(app())
       .post('/health/live')
       .set('Content-Type', 'application/json')
       .send({ big: 'x'.repeat(300_000) });
     expect(res.status).toBe(413);
     expect(res.headers['content-type']).toContain('application/problem+json');
+  });
+
+  it('accepts a JSON body between the default 100kb limit and the configured 256kb limit (pins the configured value, not just the default)', async () => {
+    // ~150kb: comfortably above express.json()'s 100kb default (would 413
+    // if `limit: '256kb'` were silently removed from app.ts) and comfortably
+    // below the configured 256kb limit. No POST route exists at this path,
+    // so a body this size parsing successfully surfaces as 404 (routing
+    // failure), not 413 (parsing failure) — proving the body itself made it
+    // past express.json() intact.
+    const res = await request(app())
+      .post('/health/live')
+      .set('Content-Type', 'application/json')
+      .send({ big: 'x'.repeat(150_000) });
+    expect(res.status).toBe(404);
   });
 
   it('renders a route that throws as application/problem+json via the error middleware', async () => {

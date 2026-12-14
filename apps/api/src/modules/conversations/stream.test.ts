@@ -1,8 +1,8 @@
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
-import type { Express } from 'express';
+import type { Express, Request, Response } from 'express';
 import type { PrismaClient } from '@prisma/client';
 import { SseParseError, SseStreamParser, type SseEvent } from '@dgta/shared';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -13,7 +13,12 @@ import { MockAIProvider } from '../ai/mockAiProvider.js';
 import { fakeMailer, loginViaMagicLink, type CapturingMailer } from '../../test/authTestHelpers.js';
 import { testEnv } from '../../test/testEnv.js';
 import { getTestPrisma, resetTestDb } from '../../test/testPrisma.js';
-import { createGenerationRegistry, estimateMaxCostMicros, type GenerationRegistry } from './streamService.js';
+import {
+  createGenerationRegistry,
+  estimateMaxCostMicros,
+  handleStreamMessage,
+  type GenerationRegistry,
+} from './streamService.js';
 
 /**
  * Integration tests for the SSE streaming endpoint — the one test file in this task the brief's
@@ -239,6 +244,119 @@ function assertDefined<T>(value: T | undefined, message = 'Expected value to be 
     throw new Error(message);
   }
   return value;
+}
+
+/**
+ * A minimal, duck-typed `Response` double used ONLY by the "response stream error handling" tests
+ * below (Finding 1 + Finding 2 fix pass). Those tests need direct, synchronous control over what
+ * `res.write()` returns (to force the backpressure/drain-wait code path deterministically) and the
+ * ability to `res.emit('error'/'close', ...)` at the exact moment the test wants to — neither of
+ * which a real OS socket/HTTP connection can guarantee on demand. Implements exactly the subset of
+ * Express's `Response` that streamService.ts actually touches (see that file:
+ * status/setHeader/flushHeaders/write/writableEnded/on/off/end) — nothing more, cast to `Response`
+ * at each call site with `as unknown as Response`.
+ */
+class FakeSseResponse extends EventEmitter {
+  writableEnded = false;
+  readonly writes: string[] = [];
+  readonly headers: Record<string, string> = {};
+  statusCode = 0;
+  private readonly writeReturnValue: boolean;
+  private writeWaiters: Array<() => void> = [];
+
+  constructor(options: { writeReturnValue?: boolean } = {}) {
+    super();
+    this.writeReturnValue = options.writeReturnValue ?? true;
+  }
+
+  status(code: number): this {
+    this.statusCode = code;
+    return this;
+  }
+
+  setHeader(name: string, value: string): this {
+    this.headers[name] = value;
+    return this;
+  }
+
+  flushHeaders(): void {
+    // no-op
+  }
+
+  write(chunk: string): boolean {
+    this.writes.push(chunk);
+    const waiters = this.writeWaiters;
+    this.writeWaiters = [];
+    for (const waiter of waiters) {
+      waiter();
+    }
+    return this.writeReturnValue;
+  }
+
+  end(): void {
+    this.writableEnded = true;
+  }
+
+  /** Resolves once `predicate(this.writes)` is true — event-driven off `write()` calls, not a
+   * real-wall-clock poll (same discipline as `postSse`'s own `waitFor` above). */
+  async waitForWrite(predicate: (writes: string[]) => boolean, timeoutMs = 5000): Promise<void> {
+    if (predicate(this.writes)) {
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`waitForWrite timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      const check = (): void => {
+        if (predicate(this.writes)) {
+          clearTimeout(timer);
+          resolve();
+        } else {
+          this.writeWaiters.push(check);
+        }
+      };
+      this.writeWaiters.push(check);
+    });
+  }
+}
+
+interface FakeLogCall {
+  level: 'warn' | 'error' | 'info';
+  args: unknown[];
+}
+
+/** A `req.log`-shaped double (pino-http's real `req.log` is only set up by the full Express
+ * middleware chain, which the two tests using `FakeSseResponse` deliberately bypass) — just enough
+ * for `req.log?.warn/error/info` call sites in streamService.ts to work and be assertable. */
+function createFakeRequest(): { req: Request; logs: FakeLogCall[] } {
+  const logs: FakeLogCall[] = [];
+  const log = {
+    warn: (...args: unknown[]): void => {
+      logs.push({ level: 'warn', args });
+    },
+    error: (...args: unknown[]): void => {
+      logs.push({ level: 'error', args });
+    },
+    info: (...args: unknown[]): void => {
+      logs.push({ level: 'info', args });
+    },
+  };
+  return { req: { log } as unknown as Request, logs };
+}
+
+/** Awaits `promise`, rejecting instead with a clear message if it doesn't settle within
+ * `timeoutMs` — a deterministic, event-driven safety bound (same convention as `postSse`'s own
+ * `waitFor` timeout above), never a polling loop. */
+async function expectSettlesWithin(promise: Promise<unknown>, timeoutMs: number, what: string): Promise<void> {
+  let timer: NodeJS.Timeout;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} did not settle within ${timeoutMs}ms`)), timeoutMs);
+  });
+  try {
+    await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer!);
+  }
 }
 
 beforeEach(async () => {
@@ -729,6 +847,156 @@ describe('disconnect handling', () => {
     } finally {
       await teardownTestServer(ctx);
     }
+  });
+});
+
+describe('response stream error handling (fix pass: res.on("error") process-crash guard)', () => {
+  it('a socket-level res "error" mid-stream does not crash the process and settles the generation as CANCELLED', async () => {
+    const prisma = getTestPrisma();
+    const clock = new ManualClock(CLOCK_START);
+    const registry = createGenerationRegistry();
+    const inner = new MockAIProvider({ delayMs: 5 });
+    const provider = new SpyAIProvider(inner);
+
+    const { assistant, version } = await createPublishedAssistant(prisma, 'dgta-res-error');
+    await createMember(prisma, 'reserror@example.com');
+    await seedGlobalBudget(prisma, 1_000_000_000n);
+    const user = await prisma.user.findUniqueOrThrow({ where: { email: 'reserror@example.com' } });
+    const conversation = await prisma.conversation.create({
+      data: { userId: user.id, assistantId: assistant.id, assistantVersionId: version.id },
+    });
+
+    const res = new FakeSseResponse();
+    const { req, logs } = createFakeRequest();
+
+    // Deliberately not awaited yet — this is the long-lived SSE handler promise, same as the
+    // `task`/`registry.trackInFlight(task)` pattern routes.ts uses in production.
+    const promise = handleStreamMessage(
+      { prisma, clock, aiProvider: provider, registry },
+      {
+        req,
+        res: res as unknown as Response,
+        userId: user.id,
+        conversation,
+        body: { content: 'Verbindung bricht mitten im Stream ab', idempotencyKey: randomUUID() },
+      },
+    );
+    registry.trackInFlight(promise);
+
+    // Wait for at least one real delta frame — i.e. the stream is actively in flight — before
+    // simulating the socket error, same timing discipline as the disconnect-handling test above.
+    await res.waitForWrite((writes) => writes.some((w) => w.includes('event: message.delta')));
+
+    // Simulate a genuine socket-level write error (ECONNRESET/EPIPE/etc.) arriving ASYNCHRONOUSLY,
+    // exactly as Node's real `http.ServerResponse` would deliver it — NOT a synchronous throw from
+    // `.write()`. Before the fix, nothing in this module ever called `res.on('error', ...)`, so an
+    // event emitted with zero listeners would make Node's EventEmitter throw — this `emit()` call
+    // itself is where that would have happened (uncaught, since nothing here guards it externally
+    // either), proving directly that a listener is now registered rather than inferring it
+    // indirectly.
+    res.emit('error', new Error('ECONNRESET'));
+
+    // The core assertion: the handler's promise must settle (not reject, not hang, and critically
+    // not escape as an unhandled exception from the `res.emit('error', ...)` call above).
+    await expect(promise).resolves.toBeUndefined();
+
+    expect(res.writableEnded).toBe(true);
+    // The provider must have observed the abort — same signal-based proof the disconnect test above uses.
+    expect(provider.signals[0]?.aborted).toBe(true);
+    // Logged (not silently swallowed), consistent with this module's existing logging conventions.
+    expect(logs.some((l) => l.level === 'warn')).toBe(true);
+
+    const generation = await prisma.generation.findFirstOrThrow({ where: { conversationId: conversation.id } });
+    expect(generation.status).toBe('CANCELLED');
+
+    const reservation = await prisma.usageReservation.findUniqueOrThrow({ where: { generationId: generation.id } });
+    expect(reservation.status).toBe('RELEASED');
+
+    const message = await prisma.message.findUnique({ where: { id: generation.id } });
+    expect(message?.status).toBe('CANCELLED');
+
+    await registry.waitForIdle();
+  });
+});
+
+describe('idempotency replay disconnect handling (fix pass: Finding 2)', () => {
+  it('a client disconnecting mid-replay while backpressured settles the handler promise instead of hanging forever', async () => {
+    const prisma = getTestPrisma();
+    const clock = new ManualClock(CLOCK_START);
+    const registry = createGenerationRegistry();
+    const inner = new MockAIProvider({ delayMs: 5 });
+    const provider = new SpyAIProvider(inner);
+
+    const { assistant, version } = await createPublishedAssistant(prisma, 'dgta-replay-disc');
+    await createMember(prisma, 'replaydisc@example.com');
+    const user = await prisma.user.findUniqueOrThrow({ where: { email: 'replaydisc@example.com' } });
+    const conversation = await prisma.conversation.create({
+      data: { userId: user.id, assistantId: assistant.id, assistantVersionId: version.id },
+    });
+
+    // A pre-existing COMPLETED generation + its stored assistant Message — exactly the invariant
+    // (`Message.id === Generation.id`) `streamStoredReplay` relies on to recover content, seeded
+    // directly rather than via a real first request, since only the REPLAY path is under test here.
+    const idempotencyKey = randomUUID();
+    const generation = await prisma.generation.create({
+      data: {
+        userId: user.id,
+        conversationId: conversation.id,
+        assistantVersionId: version.id,
+        idempotencyKey,
+        provider: 'mock',
+        model: 'mock-default',
+        status: 'COMPLETED',
+        reservedAmountMicros: 0n,
+        inputTokens: 3,
+        outputTokens: 7,
+        createdAt: clock.now(),
+      },
+    });
+    await prisma.message.create({
+      data: {
+        id: generation.id,
+        conversationId: conversation.id,
+        role: 'ASSISTANT',
+        content: 'Gespeicherte frühere Antwort',
+        status: 'COMPLETED',
+        createdAt: clock.now(),
+      },
+    });
+
+    // `write()` always reports backpressure (`false`) and this fake NEVER emits `'drain'` on its
+    // own — the only way `streamStoredReplay`'s drain-wait can ever resolve is via a REAL,
+    // wired-up `AbortController` reacting to the disconnect below. Before the fix, the function
+    // wired a throwaway, never-aborted `AbortController` into that wait, so this would hang
+    // forever.
+    const res = new FakeSseResponse({ writeReturnValue: false });
+    const { req } = createFakeRequest();
+
+    const promise = handleStreamMessage(
+      { prisma, clock, aiProvider: provider, registry },
+      {
+        req,
+        res: res as unknown as Response,
+        userId: user.id,
+        conversation,
+        body: { content: 'Replay mich erneut', idempotencyKey },
+      },
+    );
+    registry.trackInFlight(promise);
+
+    // Wait until the replay has actually started writing (backpressured on its very first frame)
+    // before simulating the disconnect.
+    await res.waitForWrite((writes) => writes.some((w) => w.includes('event: message.started')));
+
+    res.emit('close');
+
+    const TIMEOUT_MS = 2000;
+    await expectSettlesWithin(promise, TIMEOUT_MS, 'handleStreamMessage (idempotency replay)');
+    await expectSettlesWithin(registry.waitForIdle(), TIMEOUT_MS, 'registry.waitForIdle()');
+
+    expect(res.writableEnded).toBe(true);
+    // The defining property of a replay: the AI provider is never touched.
+    expect(provider.calls).toHaveLength(0);
   });
 });
 

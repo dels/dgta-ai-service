@@ -235,6 +235,67 @@ function writeSseHeaders(res: Response): void {
   res.flushHeaders();
 }
 
+/** A live connection guard returned by {@link guardSseConnection}. */
+interface ConnectionGuard {
+  /** True once a client disconnect OR a socket-level `res` error has been detected. Callers check
+   * this before writing any further SSE frame — see both call sites below. */
+  isDisconnected(): boolean;
+  /** Removes the listeners this guard registered. Must be called exactly once, AFTER the final
+   * `res.end()` of the caller's handler (see the lifetime discipline note on each call site —
+   * removing it any earlier can make a disconnect landing in a later finalize window invisible). */
+  release(): void;
+}
+
+/**
+ * Registers `res.on('close', ...)` AND `res.on('error', ...)` once, up front, before any SSE byte
+ * is written — shared by both SSE write paths in this module (the main streaming handler and the
+ * idempotency-replay path), closing two independent review findings on Task 12:
+ *
+ * - `res.on('close', ...)`: fires when the RESPONSE side closes; combined with `!res.writableEnded`
+ *   (false only if WE already called `res.end()` ourselves, i.e. a normal finish), this reliably
+ *   distinguishes "the client actually went away" from "we finished and closed normally" (see the
+ *   original comment on this logic, kept at the main streaming call site, for why `req.on('close')`
+ *   alone is NOT a reliable substitute).
+ * - `res.on('error', ...)`: `http.ServerResponse` is a Writable stream — a genuine socket-level
+ *   error (ECONNRESET, EPIPE, a client that vanishes mid-write) surfaces as an ASYNC `'error'`
+ *   event, not a synchronous throw from `.write()`. Node's EventEmitter throws if an `'error'` event
+ *   has zero listeners, and because this can happen from inside the heartbeat's bare `setInterval`
+ *   callback — outside any of this module's own try/catch stacks — an unhandled one would crash the
+ *   ENTIRE process, taking down every other member's in-flight SSE connection along with it. This
+ *   listener is the fix: log it, then treat it exactly like a detected disconnect (abort `controller`,
+ *   stop writing further frames, let the caller's promise settle cleanly) instead of letting it
+ *   escalate.
+ *
+ * Both branches converge on the same `onDisconnect` handling so there is exactly one place that
+ * decides what "the connection is gone" means, rather than two slightly different ones.
+ */
+function guardSseConnection(req: Request, res: Response, controller: AbortController): ConnectionGuard {
+  let disconnected = false;
+
+  const onDisconnect = (): void => {
+    if (!res.writableEnded) {
+      disconnected = true;
+      controller.abort();
+    }
+  };
+  const onClose = (): void => onDisconnect();
+  const onError = (err: unknown): void => {
+    req.log?.warn({ err }, 'SSE response stream errored (treating as a client disconnect)');
+    onDisconnect();
+  };
+
+  res.on('close', onClose);
+  res.on('error', onError);
+
+  return {
+    isDisconnected: () => disconnected,
+    release: () => {
+      res.off('close', onClose);
+      res.off('error', onError);
+    },
+  };
+}
+
 /**
  * Writes one SSE frame, honoring backpressure: if `res.write` returns `false`, awaits the
  * `'drain'` event before returning — `signal` bounds that wait so a dead/backpressured
@@ -294,8 +355,17 @@ const GENERIC_SSE_ERROR: SseEvent = {
  * the AI provider, `checkRateLimit`, or `reserveBudget` again — see module doc comment, decision
  * 4(a). Relies entirely on decision 1 (`Message.id === Generation.id`) to recover the content;
  * fails closed (500) rather than fabricating content if that invariant is somehow violated.
+ *
+ * Gets the SAME disconnect-detection treatment as the main streaming path (`guardSseConnection`,
+ * shared): a `res.on('close'/'error', ...)` pair is registered BEFORE the first write and spans
+ * this function's entire lifetime, released only right after the final `res.end()`. Before this
+ * fix, this function wired a throwaway `new AbortController().signal` into `writeSseFrame`'s
+ * drain-wait — one that could never actually be aborted — and registered no disconnect handling
+ * at all: a client disconnecting while `res.write()` was backpressured could hang this function's
+ * `drain`-wait forever, and with it the handler's promise tracked via `registry.trackInFlight`
+ * (used by every test's teardown and by graceful shutdown).
  */
-async function streamStoredReplay(prisma: PrismaClient, res: Response, generationId: string): Promise<void> {
+async function streamStoredReplay(prisma: PrismaClient, req: Request, res: Response, generationId: string): Promise<void> {
   const [message, generation] = await Promise.all([
     prisma.message.findUnique({ where: { id: generationId } }),
     prisma.generation.findUniqueOrThrow({ where: { id: generationId } }),
@@ -309,15 +379,32 @@ async function streamStoredReplay(prisma: PrismaClient, res: Response, generatio
   }
 
   writeSseHeaders(res);
-  const signal = new AbortController().signal;
-  await writeSseFrame(res, { type: 'message.started', data: { messageId: generationId } }, signal);
-  await writeSseFrame(
-    res,
-    { type: 'usage.updated', data: { inputTokens: generation.inputTokens ?? 0, outputTokens: generation.outputTokens ?? 0 } },
-    signal,
-  );
-  await writeSseFrame(res, { type: 'message.completed', data: { messageId: generationId, content: message.content } }, signal);
-  res.end();
+  const controller = new AbortController();
+  const guard = guardSseConnection(req, res, controller);
+  try {
+    await writeSseFrame(res, { type: 'message.started', data: { messageId: generationId } }, controller.signal);
+    if (guard.isDisconnected()) {
+      return;
+    }
+    await writeSseFrame(
+      res,
+      { type: 'usage.updated', data: { inputTokens: generation.inputTokens ?? 0, outputTokens: generation.outputTokens ?? 0 } },
+      controller.signal,
+    );
+    if (guard.isDisconnected()) {
+      return;
+    }
+    await writeSseFrame(res, { type: 'message.completed', data: { messageId: generationId, content: message.content } }, controller.signal);
+  } finally {
+    if (!res.writableEnded) {
+      try {
+        res.end();
+      } catch {
+        // The socket is already gone — nothing left to do.
+      }
+    }
+    guard.release();
+  }
 }
 
 // --- Main streaming handler ------------------------------------------------------------------
@@ -347,7 +434,7 @@ export async function handleStreamMessage(deps: StreamServiceDeps, params: Handl
   });
   if (existing) {
     if (existing.status === 'COMPLETED' && !conversation.isTemporary) {
-      await streamStoredReplay(prisma, res, existing.id);
+      await streamStoredReplay(prisma, req, res, existing.id);
       return;
     }
     // Any other status, OR a COMPLETED generation belonging to a TEMPORARY conversation (no
@@ -498,25 +585,19 @@ async function runGenerationStream(ctx: RunGenerationStreamParams): Promise<void
   const controller = new AbortController();
   registry.register(generationId, controller);
 
-  // Disconnect detection: `req.on('close')` alone is unreliable on the Node/Express versions in
-  // use here — it can fire once the request BODY has been fully read (which, for a small JSON
-  // POST body, is essentially immediately, long before the response is done), not only on a real
-  // client disconnect. `res.on('close')` fires when the RESPONSE side closes; combined with
-  // `!res.writableEnded` (false only if WE already called `res.end()` ourselves, i.e. a normal
-  // finish), this reliably distinguishes "the client actually went away" from "we finished and
-  // closed normally" — proven by this module's own disconnect-handling test (stream.test.ts),
-  // not just asserted in this comment.
-  let clientDisconnected = false;
-  const onResponseClose = (): void => {
-    if (!res.writableEnded) {
-      clientDisconnected = true;
-      controller.abort();
-    }
-  };
-  res.on('close', onResponseClose);
+  // Disconnect AND socket-error detection: see `guardSseConnection`'s own doc comment for why both
+  // `res.on('close', ...)` and `res.on('error', ...)` are needed, and why `req.on('close')` alone
+  // is NOT a reliable substitute (it can fire once the request BODY has been fully read — for a
+  // small JSON POST body, essentially immediately, long before the response is done — not only on
+  // a real client disconnect). Registered here, before any write below, and released ONLY at the
+  // very end of this function (after the final `res.end()`) — proven necessary by this module's
+  // own disconnect-handling test (stream.test.ts) and by mutation testing during Task 12 (see
+  // task-12-report.md): releasing it any earlier makes a disconnect landing in the settle/persist
+  // window below invisible.
+  const guard = guardSseConnection(req, res, controller);
 
   const heartbeat = setInterval(() => {
-    if (!res.writableEnded && !clientDisconnected) {
+    if (!res.writableEnded && !guard.isDisconnected()) {
       res.write(': ping\n\n');
     }
   }, HEARTBEAT_INTERVAL_MS);
@@ -579,14 +660,15 @@ async function runGenerationStream(ctx: RunGenerationStreamParams): Promise<void
     sseError = GENERIC_SSE_ERROR;
     req.log?.error({ err, generationId }, 'Unexpected error while streaming a generation');
   } finally {
-    // Only the heartbeat timer stops here — the 'close' listener deliberately stays registered
-    // through settle/persist/the final write below too (removed only at the very end of this
-    // function, right after `res.end()`), so a disconnect that happens during THAT window (e.g.
-    // the client vanishes while we're still awaiting `settleGeneration`/`prisma.message.create`)
-    // is still caught by `canWrite` below, instead of this handler trying to write a final SSE
-    // frame to an already-dead socket. Caught by mutation testing while building this task (see
-    // task-12-report.md): removing the listener here instead of at the very end made a
-    // `!res.writableEnded` regression in `onResponseClose` invisible to every test in this file.
+    // Only the heartbeat timer stops here — the guard's 'close'/'error' listeners deliberately
+    // stay registered through settle/persist/the final write below too (released only at the very
+    // end of this function, right after `res.end()`), so a disconnect/error that happens during
+    // THAT window (e.g. the client vanishes while we're still awaiting
+    // `settleGeneration`/`prisma.message.create`) is still caught by `canWrite` below, instead of
+    // this handler trying to write a final SSE frame to an already-dead socket. Caught by mutation
+    // testing while building Task 12 (see task-12-report.md): releasing the guard here instead of
+    // at the very end made a `!res.writableEnded` regression in disconnect detection invisible to
+    // every test in this file.
     clearInterval(heartbeat);
   }
 
@@ -632,7 +714,7 @@ async function runGenerationStream(ctx: RunGenerationStreamParams): Promise<void
     }
   }
 
-  const canWrite = !clientDisconnected && !res.writableEnded;
+  const canWrite = !guard.isDisconnected() && !res.writableEnded;
   if (canWrite) {
     try {
       if (outcome === 'COMPLETED' && usage) {
@@ -660,7 +742,7 @@ async function runGenerationStream(ctx: RunGenerationStreamParams): Promise<void
     }
   }
 
-  res.off('close', onResponseClose);
+  guard.release();
   registry.unregister(generationId);
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { encodeSseEvent } from './events.js';
-import { SseStreamParser } from './parser.js';
+import { SseParseError, SseStreamParser } from './parser.js';
 
 describe('SseStreamParser', () => {
   it('parses a single complete frame delivered in one push', () => {
@@ -94,5 +94,86 @@ describe('SseStreamParser', () => {
     expect(() => parser.push('event: message.delta\ndata: {"wrongField":1}\n\n')).toThrow();
     const events = parser.push(encodeSseEvent({ type: 'message.delta', data: { delta: 'ok' } }));
     expect(events).toEqual([{ type: 'message.delta', data: { delta: 'ok' } }]);
+  });
+
+  it('recovers an earlier valid frame via SseParseError when a later frame in the same push is malformed', () => {
+    const parser = new SseStreamParser();
+    const validFrame = encodeSseEvent({ type: 'message.delta', data: { delta: 'ok' } });
+    const malformedFrame = 'event: message.delta\ndata: {"wrongField":1}\n\n';
+
+    let thrown: unknown;
+    try {
+      parser.push(validFrame + malformedFrame);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(SseParseError);
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as SseParseError).partialEvents).toEqual([
+      { type: 'message.delta', data: { delta: 'ok' } },
+    ]);
+    // The original schema-validation error stays accessible via `.cause`.
+    expect((thrown as SseParseError).cause).toBeDefined();
+  });
+
+  it('wraps a JSON.parse failure (not just schema validation) in SseParseError, preserving the SyntaxError as .cause', () => {
+    const parser = new SseStreamParser();
+    const validFrame = encodeSseEvent({ type: 'message.delta', data: { delta: 'ok' } });
+    const malformedJsonFrame = 'event: message.delta\ndata: {not json\n\n';
+
+    let thrown: unknown;
+    try {
+      parser.push(validFrame + malformedJsonFrame);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(SseParseError);
+    expect((thrown as SseParseError).partialEvents).toEqual([
+      { type: 'message.delta', data: { delta: 'ok' } },
+    ]);
+    expect((thrown as SseParseError).cause).toBeInstanceOf(SyntaxError);
+  });
+
+  it('leaves frames after the malformed one buffered, recoverable by draining with push(\'\')', () => {
+    const parser = new SseStreamParser();
+    const firstValid = encodeSseEvent({ type: 'message.delta', data: { delta: 'before' } });
+    const malformedFrame = 'event: message.delta\ndata: {"wrongField":1}\n\n';
+    const secondValid = encodeSseEvent({ type: 'message.delta', data: { delta: 'after' } });
+
+    let thrown: unknown;
+    try {
+      parser.push(firstValid + malformedFrame + secondValid);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(SseParseError);
+    expect((thrown as SseParseError).partialEvents).toEqual([
+      { type: 'message.delta', data: { delta: 'before' } },
+    ]);
+    // The frame queued after the malformed one was never discarded — draining recovers it.
+    expect(parser.push('')).toEqual([{ type: 'message.delta', data: { delta: 'after' } }]);
+  });
+
+  it('recovers both earlier valid frames via SseParseError when a third frame in the same push is malformed', () => {
+    const parser = new SseStreamParser();
+    const firstValidFrame = encodeSseEvent({ type: 'message.started', data: { messageId: 'm1' } });
+    const secondValidFrame = encodeSseEvent({ type: 'message.delta', data: { delta: 'ok' } });
+    const malformedFrame = 'event: message.delta\ndata: {"wrongField":1}\n\n';
+
+    let thrown: unknown;
+    try {
+      parser.push(firstValidFrame + secondValidFrame + malformedFrame);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(SseParseError);
+    expect((thrown as SseParseError).partialEvents).toEqual([
+      { type: 'message.started', data: { messageId: 'm1' } },
+      { type: 'message.delta', data: { delta: 'ok' } },
+    ]);
   });
 });

@@ -1,10 +1,11 @@
 import type { Conversation, PrismaClient } from '@prisma/client';
-import { CreateConversationSchema } from '@dgta/shared';
+import { CreateConversationSchema, SendMessageSchema } from '@dgta/shared';
 import { Router } from 'express';
 import { z } from 'zod';
 import type { Clock } from '../../lib/clock.js';
 import { ProblemDetailsError } from '../../lib/errors.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
+import type { AIProvider } from '../ai/aiProvider.js';
 import {
   createConversation,
   getConversationForUser,
@@ -13,10 +14,13 @@ import {
   renameConversation,
   softDeleteConversation,
 } from './service.js';
+import { cancelGeneration, handleStreamMessage, type GenerationRegistry } from './streamService.js';
 
 export interface ConversationsRouterDeps {
   prisma: PrismaClient;
   clock: Clock;
+  aiProvider: AIProvider;
+  registry: GenerationRegistry;
 }
 
 /** Query params for `GET /api/conversations` — `limit` is clamped (not rejected) by the service; only `cursor` can be rejected (400) if malformed. */
@@ -167,6 +171,77 @@ export function createConversationsRouter(deps: ConversationsRouterDeps): Router
           return;
         }
         res.status(200).json(toResponse(deleted));
+      })
+      .catch(next);
+  });
+
+  // Ownership check first (getConversationForUser, 404 on null), THEN body validation (400) — same
+  // IDOR-choke-point discipline as every other `/:id` route in this module (see this file's own
+  // top comment): a malformed body must never be the thing that reveals whether a conversation
+  // exists. This is the one deliberate departure from the task-12 brief's own step-3.1 prose
+  // ("Zod-validate body; getConversationForUser"), which lists them in the opposite order.
+  router.post('/:id/messages/stream', (req, res, next) => {
+    getConversationForUser(deps.prisma, req.user!.id, req.params['id'])
+      .then((conversation) => {
+        if (!conversation) {
+          next(notFound());
+          return;
+        }
+
+        const parseResult = SendMessageSchema.safeParse(req.body);
+        if (!parseResult.success) {
+          next(badRequest('Invalid request body.'));
+          return;
+        }
+
+        // Fire-and-forget from Express's point of view (an SSE response is long-lived — this
+        // route handler returns long before the stream itself finishes) — tracked via the
+        // registry so a test (or, in principle, graceful shutdown) can wait for every in-flight
+        // stream to settle. Any rejection reaching here either happened BEFORE any SSE bytes were
+        // written (headersSent === false — a normal `next(err)` renders the usual problem-details
+        // JSON body) or is an unexpected error AFTER streaming started, which is already logged
+        // from inside streamService.ts and has nothing further this layer can usefully do (the
+        // response is either already ended or its socket is already gone).
+        const task = handleStreamMessage(
+          { prisma: deps.prisma, clock: deps.clock, aiProvider: deps.aiProvider, registry: deps.registry },
+          { req, res, userId: req.user!.id, conversation, body: parseResult.data },
+        ).catch((err: unknown) => {
+          if (!res.headersSent) {
+            next(err);
+          }
+        });
+        deps.registry.trackInFlight(task);
+      })
+      .catch(next);
+  });
+
+  router.post('/:id/cancel', (req, res, next) => {
+    getConversationForUser(deps.prisma, req.user!.id, req.params['id'])
+      .then(async (conversation) => {
+        if (!conversation) {
+          next(notFound());
+          return;
+        }
+
+        const result = await cancelGeneration(
+          { prisma: deps.prisma, registry: deps.registry },
+          { userId: req.user!.id, conversationId: conversation.id },
+        );
+        if (result.status === 'not_found') {
+          next(
+            new ProblemDetailsError({
+              status: 404,
+              title: 'Not Found',
+              detail: 'No active generation exists for this conversation.',
+            }),
+          );
+          return;
+        }
+        // 202: the actual cancellation (aborting the provider call, settling the generation,
+        // persisting the partial Message, writing message.cancelled) finishes asynchronously in
+        // the original stream request's own handler — this response only acknowledges that the
+        // abort signal was raised, it is not itself that completion.
+        res.status(202).json({ status: 'cancelling' });
       })
       .catch(next);
   });

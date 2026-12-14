@@ -10,6 +10,8 @@ import { createHttpLogger, createLogger } from './lib/logger.js';
 import { csrfProtection } from './middleware/csrfProtection.js';
 import { sessionMiddleware } from './middleware/session.js';
 import { createAssistantsRouter } from './modules/assistants/routes.js';
+import type { AIProvider } from './modules/ai/aiProvider.js';
+import { createAIProvider } from './modules/ai/providerFactory.js';
 import type { Mailer } from './modules/auth/mailer.js';
 import { SmtpMailer } from './modules/auth/mailer.js';
 import { MagicLinkStrategy } from './modules/auth/magicLinkStrategy.js';
@@ -17,6 +19,7 @@ import type { OidcStrategy } from './modules/auth/oidcStrategy.js';
 import { createAuthRouter } from './modules/auth/routes.js';
 import { SessionService } from './modules/auth/sessionService.js';
 import { createConversationsRouter } from './modules/conversations/routes.js';
+import { createGenerationRegistry, type GenerationRegistry } from './modules/conversations/streamService.js';
 import { createHealthRouter } from './modules/health/routes.js';
 
 /**
@@ -45,6 +48,14 @@ import { createHealthRouter } from './modules/health/routes.js';
  * immediately below, rather than silently booting with OIDC routes that
  * would 404 like magic-link mode's absence of them (a configuration bug,
  * not an intentional mode).
+ *
+ * `aiProvider` (Task 12): optional, defaults to `createAIProvider(env)` when
+ * omitted (`MockAIProvider` for `env.aiProvider === 'mock'`, a real
+ * `OpenAIProvider` built from `env.openaiApiKey` otherwise) — same
+ * defaulting pattern as `mailer`. `generationRegistry` (Task 12): optional,
+ * defaults to a fresh in-process `createGenerationRegistry()` — tests that
+ * need to `await registry.waitForIdle()` before e.g. `resetTestDb()` pass
+ * their own instance explicitly and keep a reference to it.
  */
 export function createApp(deps: {
   env: AppEnv;
@@ -52,9 +63,13 @@ export function createApp(deps: {
   prisma: PrismaClient;
   mailer?: Mailer;
   oidcStrategy?: OidcStrategy;
+  aiProvider?: AIProvider;
+  generationRegistry?: GenerationRegistry;
 }): express.Express {
   const { env, clock, prisma } = deps;
   const mailer = deps.mailer ?? new SmtpMailer(env);
+  const aiProvider = deps.aiProvider ?? createAIProvider(env);
+  const generationRegistry = deps.generationRegistry ?? createGenerationRegistry();
   const logger = createLogger(env);
 
   if (env.authMode === 'oidc' && !deps.oidcStrategy) {
@@ -148,7 +163,7 @@ export function createApp(deps: {
     }),
   );
   app.use('/api/assistants', createAssistantsRouter({ prisma }));
-  app.use('/api/conversations', createConversationsRouter({ prisma, clock }));
+  app.use('/api/conversations', createConversationsRouter({ prisma, clock, aiProvider, registry: generationRegistry }));
 
   // Error-handling middleware must be registered last.
   app.use(problemDetailsMiddleware());

@@ -1,0 +1,690 @@
+import { once } from 'node:events';
+import type { Conversation, PrismaClient } from '@prisma/client';
+import { encodeSseEvent, type SendMessage, type SseEvent } from '@dgta/shared';
+import type { Request, Response } from 'express';
+import type { Clock } from '../../lib/clock.js';
+import { ProblemDetailsError } from '../../lib/errors.js';
+import type { AIProvider, AIRequest, AIStreamEvent } from '../ai/aiProvider.js';
+import { GenerationAlreadySettledError, reserveBudget, settleGeneration } from '../usage/budgetService.js';
+import { checkRateLimit } from '../usage/rateLimitService.js';
+
+/**
+ * The streaming integration layer: ties Task 9 (conversation ownership), Task 10 (the
+ * `AIProvider` contract), Task 11 (budget reservation/settlement + rate limiting), and Task 5
+ * (the `SseEvent` wire protocol) together behind `POST /:id/messages/stream` and
+ * `POST /:id/cancel`. See routes.ts for the two route handlers; everything below is pure-ish
+ * logic operating directly on `req`/`res` (kept together with the Express types rather than
+ * behind an abstraction, since this module's whole job is producing/observing HTTP streaming
+ * behavior — res.write/res.on('close')/backpressure — not something worth hiding).
+ *
+ * Deliberate design decisions this module makes that neither the brief nor earlier tasks fully
+ * specified (see task-12-report.md for the full reasoning):
+ *
+ * 1. `message.started`'s `messageId` (and every other SSE event's `messageId`) IS the
+ *    `Generation.id` — reused directly as the assistant reply's message identifier. The
+ *    assistant's `Message` row (persisted at completion/cancellation, never for a temporary
+ *    conversation) is created with an EXPLICIT `id: generationId`, not Prisma's default `uuid()`.
+ *    This avoids minting a placeholder empty `Message` row before any content exists, AND is what
+ *    makes a `COMPLETED`-idempotency-replay's stored-result lookup trivial: `Message.id ===
+ *    Generation.id`, so `prisma.message.findUnique({ where: { id: generationId } })` finds it
+ *    directly — there is no other link between the two tables (`Message` has no
+ *    `generationId` column).
+ * 2. `AIStreamEvent.error` → `SseEvent` `error`: the provider's own `code`/`message` are NEVER
+ *    forwarded verbatim to the client — `message` may be in English and may contain
+ *    provider-internal detail, and the Global Constraint on UI copy requires every member-facing
+ *    string to be German. `mapProviderErrorToSse` below maps each of the three `code`s to a fixed
+ *    German title/detail pair instead; the original `code`/`message` are logged server-side only
+ *    (`req.log`), same posture as `problemDetailsMiddleware`'s generic-500 behavior.
+ * 3. Message sourcing: for a non-temporary conversation, the member's own turn is persisted
+ *    (`role: USER`, `status: COMPLETED`) once this request has WON the atomic claim below (see
+ *    decision 4) — never earlier, so a rejected/duplicate request never leaves an orphaned
+ *    `Message` row — and `AIRequest.messages` is built from every prior persisted `Message` row
+ *    (`createdAt asc`) plus this new turn. A client-supplied `body.history` is IGNORED for a
+ *    non-temporary conversation (the DB is the one authoritative source once persistence exists
+ *    at all) — never 400s on it being present, since a well-behaved client may send it
+ *    defensively regardless of `isTemporary`. For a TEMPORARY conversation, no `Message` row is
+ *    EVER written (Global Constraint: temporary-chat privacy) — `AIRequest.messages` is built
+ *    entirely from `body.history` (the client's own resend) plus the new turn.
+ * 4. Idempotency has TWO layers, not one: (a) a lightweight pre-check (`findFirst` on
+ *    `(conversationId, idempotencyKey, userId)`) BEFORE touching `checkRateLimit`/`reserveBudget`
+ *    at all — a `COMPLETED` non-temporary replay streams the stored result without calling the AI
+ *    provider or re-spending budget/rate-limit allowance; anything else found (including a
+ *    `COMPLETED` generation belonging to a TEMPORARY conversation — see its own note below) is a
+ *    409 conflict. (b) an ATOMIC CLAIM (`generation.updateMany({ where: { id, userId, status:
+ *    'RESERVED' }, data: { status: 'RUNNING', ... } })`) immediately after `reserveBudget`
+ *    returns — `reserveBudget`'s OWN internal idempotency handling (Task 11) can hand two
+ *    genuinely-concurrent duplicate requests (e.g. a client double-click, both racing past layer
+ *    (a) before either had inserted a row yet) the SAME `generationId`, in ANY status; without
+ *    this second claim, both requests would then stream, settle, and persist independently
+ *    against the same `Generation`/`Message` id — a double-settle (caught, see decision 5) and,
+ *    worse, two independent HTTP responses racing to write the "same" content. The claim's
+ *    `WHERE status: 'RESERVED'` makes exactly one of them win; the loser gets a 409, same as
+ *    layer (a)'s conflict case.
+ *    **A known, documented brief-vs-implementation gap**: with the spec's
+ *    `maxConcurrentGenerationsPerMember: 1` default, the task-12 brief's own "rejects a second
+ *    concurrent stream request ... with 409 ... mapped from reserveBudget's 'concurrent_generation'
+ *    rejection" scenario in practice surfaces as `member_concurrency_limit` instead (the
+ *    member-concurrency check runs, and rejects, before the per-conversation partial-unique-index
+ *    insert is ever attempted) — both map to the same HTTP 409, so the externally-observable
+ *    behavior the brief's test describes is correct, but the INTERNAL rejection reason differs
+    * from what the brief's prose literally names. Documented here and in the test file, not
+ *    "fixed" by weakening the concurrency limit, which would be a real regression.
+ * 5. `settleGeneration`'s `GenerationAlreadySettledError`: caught and logged-then-ignored
+ *    (`req.log.info`, never `.error`) — a legitimate, benign outcome of an explicit `/cancel`
+ *    request and this handler's own disconnect-detected abort racing each other for the SAME
+ *    generation. Whichever call reaches `settleGeneration` second finds the reservation already
+ *    `RELEASED` and has nothing useful left to do; by construction (the atomic claim in decision
+ *    4), this is the ONLY way two settle attempts for the same generation can ever happen in this
+ *    module, so treating it as a no-op here can't silently mask some other double-settle bug.
+ *
+ * **Known Plan-1 limitation (documented, not fixed — flagged as a Plan 3 follow-up)**: the
+ * `GenerationRegistry` below is a transient, in-process `Map<generationId, AbortController>` — the
+ * brief's own text explicitly sanctions this (not the kind of durable state the Global
+ * Constraints forbid: losing it on a crash/restart just means an in-flight generation is cleaned
+ * up later by its own eventual settlement/timeout rather than cleanly cancelled). If this API
+ * ever runs as more than one process/instance, a `/cancel` request can land on a DIFFERENT
+ * instance than the one actually running the stream, and has no way to reach across processes to
+ * abort it — Plan 3's follow-up is Postgres `LISTEN`/`NOTIFY` instead of this in-process map.
+ * Relatedly: a process crash, or a graceful-shutdown drain timeout, mid-stream leaves that
+ * generation's `Generation`/`UsageReservation` rows `RUNNING`/`OPEN` forever — no sweeper/reaper
+ * job exists in this plan to reconcile an orphaned reservation, so (combined with the spec's
+ * `maxConcurrentGenerationsPerMember: 1` default) a member whose single in-flight generation is
+ * orphaned this way is locked out of starting a new one until an operator manually intervenes.
+ * Flagged as a real, open gap — not addressed by this task.
+ */
+
+// --- Rate limit / concurrency constants -------------------------------------------------------
+
+/**
+ * Spec defaults (init.md §11: "5 Nachrichten pro Minute" / "50 ... pro Tag" / "500 ... pro
+ * Monat" / "1 gleichzeitige Generierung pro Mitglied") — hardcoded for Plan 1, same
+ * future-admin-config comment pattern already used for the session/magic-link token TTLs
+ * (Tasks 4/6): a later plan may move these into `AppSettings` once an admin UI exists to edit
+ * them.
+ */
+const PER_MINUTE_LIMIT = 5;
+const PER_DAY_LIMIT = 50;
+const PER_MONTH_LIMIT = 500;
+export const MAX_CONCURRENT_GENERATIONS_PER_MEMBER = 1;
+
+/** How often a `: ping` comment line is written to keep an idle SSE connection (and any
+ * intermediary proxy/load balancer's own idle timeout) alive. */
+const HEARTBEAT_INTERVAL_MS = 15_000;
+
+const MICROS_PER_UNIT = 1_000_000n;
+
+// --- Generation registry (transient, in-process — see module doc comment) ---------------------
+
+export interface GenerationRegistry {
+  register(generationId: string, controller: AbortController): void;
+  get(generationId: string): AbortController | undefined;
+  unregister(generationId: string): void;
+  /** Fire-and-forget route handlers register their own top-level promise here (see routes.ts) so
+   * a caller — chiefly a test's `afterEach` — can `await waitForIdle()` before e.g. `resetTestDb()`,
+   * which would otherwise race a generation's still-in-flight settle/persist work from a
+   * previous test (a documented flakiness root-cause this task was specifically warned about). */
+  trackInFlight(promise: Promise<unknown>): void;
+  waitForIdle(): Promise<void>;
+}
+
+export function createGenerationRegistry(): GenerationRegistry {
+  const controllers = new Map<string, AbortController>();
+  const inFlight = new Set<Promise<unknown>>();
+
+  return {
+    register(generationId, controller) {
+      controllers.set(generationId, controller);
+    },
+    get(generationId) {
+      return controllers.get(generationId);
+    },
+    unregister(generationId) {
+      controllers.delete(generationId);
+    },
+    trackInFlight(promise) {
+      const settled: Promise<unknown> = promise.catch(() => undefined).finally(() => {
+        inFlight.delete(settled);
+      });
+      inFlight.add(settled);
+    },
+    async waitForIdle() {
+      await Promise.allSettled([...inFlight]);
+    },
+  };
+}
+
+// --- Cost estimation (reservation-time only — see budgetService.ts for the actual-cost logic) --
+
+/** Ceiling integer division for bigints. Used ONLY for the conservative RESERVATION-time cost
+ * estimate below — the opposite rounding direction from `settleGeneration`'s floor division at
+ * ACTUAL-cost time, deliberately: a reservation must never UNDER-estimate what might be spent,
+ * while a final settlement rounding down is the already-documented conservative direction for
+ * that side (see budgetService.ts). */
+function ceilDiv(numerator: bigint, denominator: bigint): bigint {
+  if (denominator <= 0n) {
+    return 0n;
+  }
+  return (numerator + denominator - 1n) / denominator;
+}
+
+async function findCurrentModelPrice(prisma: PrismaClient, clock: Clock, provider: string, model: string) {
+  const now = clock.now();
+  return prisma.modelPrice.findFirst({
+    where: { provider, model, validFrom: { lte: now }, OR: [{ validTo: null }, { validTo: { gt: now } }] },
+    orderBy: { validFrom: 'desc' },
+  });
+}
+
+/**
+ * Conservative pre-reservation cost estimate: `assistantVersion.maxOutputTokens` at the current
+ * `ModelPrice`'s output rate, plus a simple `totalInputChars / 4` token-count heuristic (not a
+ * real tokenizer — this only needs to be conservative enough for a RESERVATION ceiling, the real
+ * charge at settlement time comes from the provider's own reported token counts) at the regular
+ * (non-cached) input rate — assuming no caching discount is the conservative direction here too.
+ *
+ * No `ModelPrice` row configured for a NON-mock provider is treated as a deployment
+ * misconfiguration and fails closed (500) — silently reserving 0 micros for a real,
+ * money-spending provider would be a live budget bypass, which this app's CLAUDE.md explicitly
+ * forbids ("Do not replace a missing security decision with an insecure default"). The `mock`
+ * provider is the one deliberate exception: it never calls a real paid API (Global Constraint:
+ * no paid API calls in this plan), so a cost of 0 for it is accurate, not a bypass — and no
+ * `ModelPrice` row is seeded for it anywhere in this plan (`apps/api/prisma/seed.ts` seeds none at
+ * all), so this exception is also what keeps local dev/test (the default `AI_PROVIDER=mock`)
+ * working without an extra seed step.
+ */
+export async function estimateMaxCostMicros(
+  prisma: PrismaClient,
+  clock: Clock,
+  params: {
+    provider: string;
+    model: string;
+    systemPrompt: string;
+    messages: Array<{ content: string }>;
+    maxOutputTokens: number;
+  },
+): Promise<bigint> {
+  const price = await findCurrentModelPrice(prisma, clock, params.provider, params.model);
+  if (!price) {
+    if (params.provider === 'mock') {
+      return 0n;
+    }
+    throw new ProblemDetailsError({
+      status: 500,
+      title: 'Internal Server Error',
+      detail: 'No pricing is configured for this assistant.',
+    });
+  }
+
+  const totalInputChars =
+    params.systemPrompt.length + params.messages.reduce((sum, m) => sum + m.content.length, 0);
+  const estimatedInputTokens = BigInt(Math.ceil(totalInputChars / 4));
+
+  const inputCost = ceilDiv(estimatedInputTokens * price.inputPricePerMillionMicros, MICROS_PER_UNIT);
+  const outputCost = ceilDiv(BigInt(params.maxOutputTokens) * price.outputPricePerMillionMicros, MICROS_PER_UNIT);
+  return inputCost + outputCost;
+}
+
+// --- SSE wire helpers -----------------------------------------------------------------------
+
+function writeSseHeaders(res: Response): void {
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+}
+
+/**
+ * Writes one SSE frame, honoring backpressure: if `res.write` returns `false`, awaits the
+ * `'drain'` event before returning — `signal` bounds that wait so a dead/backpressured
+ * connection whose `'drain'` will never fire (the client vanished) can't hang this handler
+ * forever (Task 10's own inactivity timer does NOT run while an AI provider generator is
+ * suspended at a `yield` awaiting its consumer, so nothing else would ever un-stick this).
+ * Deliberately does NOT itself check `signal.aborted` before writing — the final `message.cancelled`
+ * frame must still be written even though the signal is, by definition, already aborted by the
+ * time that branch runs.
+ */
+async function writeSseFrame(res: Response, event: SseEvent, signal: AbortSignal): Promise<void> {
+  if (res.writableEnded) {
+    return;
+  }
+  const ok = res.write(encodeSseEvent(event));
+  if (!ok && !res.writableEnded) {
+    try {
+      await once(res, 'drain', { signal });
+    } catch {
+      // Either `signal` aborted while we were waiting, or the response itself errored — either
+      // way, stop waiting. The caller re-checks `signal.aborted`/`res.writableEnded` afterward.
+    }
+  }
+}
+
+/** Fixed German title/detail pairs for a provider-reported error — see module doc comment,
+ * decision 2: the provider's own `code`/`message` are never forwarded to the client. */
+function mapProviderErrorToSse(code: Extract<AIStreamEvent, { type: 'error' }>['code']): SseEvent {
+  const titles: Record<string, string> = {
+    rate_limited: 'Der KI-Dienst ist überlastet',
+    timeout: 'Zeitüberschreitung beim KI-Dienst',
+    provider_error: 'Fehler beim KI-Dienst',
+  };
+  return {
+    type: 'error',
+    data: {
+      title: titles[code] ?? 'Fehler beim KI-Dienst',
+      detail: 'Bitte versuchen Sie es später erneut.',
+    },
+  };
+}
+
+const UNEXPECTED_END_SSE_ERROR: SseEvent = {
+  type: 'error',
+  data: { title: 'Fehler beim KI-Dienst', detail: 'Bitte versuchen Sie es später erneut.' },
+};
+
+const GENERIC_SSE_ERROR: SseEvent = {
+  type: 'error',
+  data: { title: 'Interner Fehler', detail: 'Bei der Verarbeitung ist ein unerwarteter Fehler aufgetreten.' },
+};
+
+// --- Idempotency replay --------------------------------------------------------------------
+
+/**
+ * Streams back a previously-COMPLETED, non-temporary generation's stored result without touching
+ * the AI provider, `checkRateLimit`, or `reserveBudget` again — see module doc comment, decision
+ * 4(a). Relies entirely on decision 1 (`Message.id === Generation.id`) to recover the content;
+ * fails closed (500) rather than fabricating content if that invariant is somehow violated.
+ */
+async function streamStoredReplay(prisma: PrismaClient, res: Response, generationId: string): Promise<void> {
+  const [message, generation] = await Promise.all([
+    prisma.message.findUnique({ where: { id: generationId } }),
+    prisma.generation.findUniqueOrThrow({ where: { id: generationId } }),
+  ]);
+  if (!message) {
+    throw new ProblemDetailsError({
+      status: 500,
+      title: 'Internal Server Error',
+      detail: 'The stored result for this generation is missing.',
+    });
+  }
+
+  writeSseHeaders(res);
+  const signal = new AbortController().signal;
+  await writeSseFrame(res, { type: 'message.started', data: { messageId: generationId } }, signal);
+  await writeSseFrame(
+    res,
+    { type: 'usage.updated', data: { inputTokens: generation.inputTokens ?? 0, outputTokens: generation.outputTokens ?? 0 } },
+    signal,
+  );
+  await writeSseFrame(res, { type: 'message.completed', data: { messageId: generationId, content: message.content } }, signal);
+  res.end();
+}
+
+// --- Main streaming handler ------------------------------------------------------------------
+
+export interface StreamServiceDeps {
+  prisma: PrismaClient;
+  clock: Clock;
+  aiProvider: AIProvider;
+  registry: GenerationRegistry;
+}
+
+export interface HandleStreamMessageParams {
+  req: Request;
+  res: Response;
+  userId: string;
+  conversation: Conversation;
+  body: SendMessage;
+}
+
+export async function handleStreamMessage(deps: StreamServiceDeps, params: HandleStreamMessageParams): Promise<void> {
+  const { prisma, clock, aiProvider, registry } = deps;
+  const { req, res, userId, conversation, body } = params;
+
+  // Layer (a) of idempotency — see module doc comment, decision 4.
+  const existing = await prisma.generation.findFirst({
+    where: { conversationId: conversation.id, idempotencyKey: body.idempotencyKey, userId },
+  });
+  if (existing) {
+    if (existing.status === 'COMPLETED' && !conversation.isTemporary) {
+      await streamStoredReplay(prisma, res, existing.id);
+      return;
+    }
+    // Any other status, OR a COMPLETED generation belonging to a TEMPORARY conversation (no
+    // durable place to recover that conversation's content from — see module doc comment,
+    // decision 3) — reported as a conflict either way, never silently re-run.
+    throw new ProblemDetailsError({
+      status: 409,
+      title: 'Conflict',
+      detail: 'A generation for this conversation and idempotency key is already in flight or was already finalized.',
+    });
+  }
+
+  const rateLimitResult = await checkRateLimit(prisma, clock, {
+    userId,
+    perMinuteLimit: PER_MINUTE_LIMIT,
+    perDayLimit: PER_DAY_LIMIT,
+    perMonthLimit: PER_MONTH_LIMIT,
+  });
+  if (!rateLimitResult.allowed) {
+    if (rateLimitResult.retryAfterSeconds !== undefined) {
+      res.setHeader('Retry-After', String(rateLimitResult.retryAfterSeconds));
+    }
+    throw new ProblemDetailsError({ status: 429, title: 'Too Many Requests', detail: 'Rate limit exceeded.' });
+  }
+
+  const assistantVersion = await prisma.assistantVersion.findUniqueOrThrow({
+    where: { id: conversation.assistantVersionId },
+  });
+
+  // See module doc comment, decision 3: a client-supplied `body.history` is ignored for a
+  // non-temporary conversation — the DB is authoritative once persistence exists at all.
+  const priorTurns: Array<{ role: 'user' | 'assistant'; content: string }> = conversation.isTemporary
+    ? (body.history ?? []).map((h) => ({ role: h.role, content: h.content }))
+    : (
+        await prisma.message.findMany({
+          where: { conversationId: conversation.id },
+          orderBy: { createdAt: 'asc' },
+        })
+      )
+        .filter((m) => m.role === 'USER' || m.role === 'ASSISTANT')
+        .map((m) => ({ role: m.role === 'ASSISTANT' ? ('assistant' as const) : ('user' as const), content: m.content }));
+
+  const messages = [...priorTurns, { role: 'user' as const, content: body.content }];
+
+  const estimatedMaxCostMicros = await estimateMaxCostMicros(prisma, clock, {
+    provider: assistantVersion.provider,
+    model: assistantVersion.model,
+    systemPrompt: assistantVersion.systemPrompt,
+    messages,
+    maxOutputTokens: assistantVersion.maxOutputTokens,
+  });
+
+  const reserveResult = await reserveBudget(prisma, clock, {
+    userId,
+    conversationId: conversation.id,
+    idempotencyKey: body.idempotencyKey,
+    assistantVersionId: assistantVersion.id,
+    provider: assistantVersion.provider,
+    model: assistantVersion.model,
+    estimatedMaxCostMicros,
+    maxConcurrentGenerationsPerMember: MAX_CONCURRENT_GENERATIONS_PER_MEMBER,
+  });
+
+  if ('rejected' in reserveResult) {
+    if (reserveResult.reason === 'concurrent_generation' || reserveResult.reason === 'member_concurrency_limit') {
+      throw new ProblemDetailsError({
+        status: 409,
+        title: 'Conflict',
+        detail: `Rejected: ${reserveResult.reason}.`,
+      });
+    }
+    throw new ProblemDetailsError({
+      status: 402,
+      title: 'Payment Required',
+      detail: `Rejected: ${reserveResult.reason}.`,
+    });
+  }
+
+  const generationId = reserveResult.generationId;
+  const now = clock.now();
+
+  // Layer (b) of idempotency — see module doc comment, decision 4.
+  const claim = await prisma.generation.updateMany({
+    where: { id: generationId, userId, status: 'RESERVED' },
+    data: { status: 'RUNNING', startedAt: now },
+  });
+  if (claim.count !== 1) {
+    throw new ProblemDetailsError({
+      status: 409,
+      title: 'Conflict',
+      detail: 'This generation is already being handled by another request.',
+    });
+  }
+
+  if (!conversation.isTemporary) {
+    await prisma.message.create({
+      data: {
+        conversationId: conversation.id,
+        role: 'USER',
+        content: body.content,
+        status: 'COMPLETED',
+        createdAt: now,
+      },
+    });
+  }
+
+  const aiRequest: AIRequest = {
+    systemPrompt: assistantVersion.systemPrompt,
+    messages,
+    model: assistantVersion.model,
+    modelParameters: (assistantVersion.modelParameters ?? {}) as Record<string, unknown>,
+    maxOutputTokens: assistantVersion.maxOutputTokens,
+    ...(assistantVersion.knowledgeBaseId ? { knowledgeVectorStoreId: assistantVersion.knowledgeBaseId } : {}),
+  };
+
+  await runGenerationStream({
+    prisma,
+    clock,
+    aiProvider,
+    registry,
+    req,
+    res,
+    generationId,
+    conversationId: conversation.id,
+    isTemporary: conversation.isTemporary,
+    request: aiRequest,
+  });
+}
+
+interface RunGenerationStreamParams {
+  prisma: PrismaClient;
+  clock: Clock;
+  aiProvider: AIProvider;
+  registry: GenerationRegistry;
+  req: Request;
+  res: Response;
+  generationId: string;
+  conversationId: string;
+  isTemporary: boolean;
+  request: AIRequest;
+}
+
+type Outcome = 'COMPLETED' | 'CANCELLED' | 'FAILED';
+
+async function runGenerationStream(ctx: RunGenerationStreamParams): Promise<void> {
+  const { prisma, clock, aiProvider, registry, req, res, generationId, conversationId, isTemporary, request } = ctx;
+
+  const controller = new AbortController();
+  registry.register(generationId, controller);
+
+  // Disconnect detection: `req.on('close')` alone is unreliable on the Node/Express versions in
+  // use here — it can fire once the request BODY has been fully read (which, for a small JSON
+  // POST body, is essentially immediately, long before the response is done), not only on a real
+  // client disconnect. `res.on('close')` fires when the RESPONSE side closes; combined with
+  // `!res.writableEnded` (false only if WE already called `res.end()` ourselves, i.e. a normal
+  // finish), this reliably distinguishes "the client actually went away" from "we finished and
+  // closed normally" — proven by this module's own disconnect-handling test (stream.test.ts),
+  // not just asserted in this comment.
+  let clientDisconnected = false;
+  const onResponseClose = (): void => {
+    if (!res.writableEnded) {
+      clientDisconnected = true;
+      controller.abort();
+    }
+  };
+  res.on('close', onResponseClose);
+
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded && !clientDisconnected) {
+      res.write(': ping\n\n');
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+  heartbeat.unref();
+
+  let outcome: Outcome | undefined;
+  let content = '';
+  const citations: Array<{ title: string; url?: string; snippet?: string }> = [];
+  let usage: { inputTokens: number; cachedInputTokens: number; outputTokens: number } | undefined;
+  let providerRequestId: string | undefined;
+  let sseError: SseEvent | undefined;
+
+  try {
+    writeSseHeaders(res);
+    await writeSseFrame(res, { type: 'message.started', data: { messageId: generationId } }, controller.signal);
+
+    for await (const event of aiProvider.streamResponse(request, controller.signal)) {
+      if (event.type === 'delta') {
+        content += event.text;
+        await writeSseFrame(res, { type: 'message.delta', data: { delta: event.text } }, controller.signal);
+      } else if (event.type === 'citation') {
+        citations.push(event.citation);
+        await writeSseFrame(res, { type: 'message.citation', data: { citation: event.citation } }, controller.signal);
+      } else if (event.type === 'completed') {
+        content = event.content;
+        usage = event.usage;
+        providerRequestId = event.providerRequestId;
+        outcome = 'COMPLETED';
+        break;
+      } else if (event.type === 'error') {
+        req.log?.warn({ code: event.code, message: event.message }, 'AI provider stream error');
+        outcome = 'FAILED';
+        sseError = mapProviderErrorToSse(event.code);
+        break;
+      }
+      // 'started' is the provider's OWN internal signal (distinct from the message.started SSE
+      // frame we already wrote above) — nothing to do.
+      if (controller.signal.aborted) {
+        break;
+      }
+    }
+
+    if (outcome === undefined) {
+      // The generator ended without yielding 'completed' or 'error'. Per Task 10's documented
+      // consumer contract, this happens on an abort (ours, via /cancel or disconnect detection) —
+      // the expected, common case. A generator ending silently with NO abort at all would be a
+      // contract violation by whatever AIProvider is wired in; treated conservatively as FAILED
+      // (never silently reported as a success) rather than assumed to be a benign cancellation.
+      outcome = controller.signal.aborted ? 'CANCELLED' : 'FAILED';
+      if (outcome === 'FAILED') {
+        sseError = UNEXPECTED_END_SSE_ERROR;
+        req.log?.error(
+          { generationId },
+          'AI provider stream ended without a completed/error event and no abort was requested',
+        );
+      }
+    }
+  } catch (err) {
+    outcome = 'FAILED';
+    sseError = GENERIC_SSE_ERROR;
+    req.log?.error({ err, generationId }, 'Unexpected error while streaming a generation');
+  } finally {
+    // Only the heartbeat timer stops here — the 'close' listener deliberately stays registered
+    // through settle/persist/the final write below too (removed only at the very end of this
+    // function, right after `res.end()`), so a disconnect that happens during THAT window (e.g.
+    // the client vanishes while we're still awaiting `settleGeneration`/`prisma.message.create`)
+    // is still caught by `canWrite` below, instead of this handler trying to write a final SSE
+    // frame to an already-dead socket. Caught by mutation testing while building this task (see
+    // task-12-report.md): removing the listener here instead of at the very end made a
+    // `!res.writableEnded` regression in `onResponseClose` invisible to every test in this file.
+    clearInterval(heartbeat);
+  }
+
+  try {
+    await settleGeneration(prisma, clock, {
+      generationId,
+      status: outcome,
+      ...(outcome === 'COMPLETED' && usage
+        ? {
+            actualInputTokens: usage.inputTokens,
+            actualCachedInputTokens: usage.cachedInputTokens,
+            actualOutputTokens: usage.outputTokens,
+          }
+        : {}),
+      ...(providerRequestId !== undefined ? { providerRequestId } : {}),
+    });
+  } catch (err) {
+    if (err instanceof GenerationAlreadySettledError) {
+      // Benign, documented race — see module doc comment, decision 5.
+      req.log?.info({ generationId }, 'Generation was already settled (benign cancel/disconnect race) — ignoring.');
+    } else {
+      req.log?.error({ err, generationId }, 'Failed to settle generation after streaming ended');
+    }
+  }
+
+  // FAILED: deliberately no Message row persisted — MessageStatus only has COMPLETED|CANCELLED,
+  // neither of which honestly describes a provider failure (see module doc comment, decision 3).
+  if (!isTemporary && (outcome === 'COMPLETED' || outcome === 'CANCELLED')) {
+    try {
+      await prisma.message.create({
+        data: {
+          id: generationId,
+          conversationId,
+          role: 'ASSISTANT',
+          content,
+          status: outcome,
+          createdAt: clock.now(),
+          ...(citations.length > 0 ? { citations } : {}),
+        },
+      });
+    } catch (err) {
+      req.log?.error({ err, generationId }, 'Failed to persist the assistant message after streaming ended');
+    }
+  }
+
+  const canWrite = !clientDisconnected && !res.writableEnded;
+  if (canWrite) {
+    try {
+      if (outcome === 'COMPLETED' && usage) {
+        await writeSseFrame(
+          res,
+          { type: 'usage.updated', data: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } },
+          controller.signal,
+        );
+        await writeSseFrame(res, { type: 'message.completed', data: { messageId: generationId, content } }, controller.signal);
+      } else if (outcome === 'CANCELLED') {
+        await writeSseFrame(res, { type: 'message.cancelled', data: { messageId: generationId } }, controller.signal);
+      } else if (outcome === 'FAILED' && sseError) {
+        await writeSseFrame(res, sseError, controller.signal);
+      }
+    } catch (err) {
+      req.log?.error({ err, generationId }, 'Failed to write the final SSE frame');
+    }
+  }
+
+  if (!res.writableEnded) {
+    try {
+      res.end();
+    } catch {
+      // The socket is already gone — nothing left to do.
+    }
+  }
+
+  res.off('close', onResponseClose);
+  registry.unregister(generationId);
+}
+
+// --- Cancel ----------------------------------------------------------------------------------
+
+export type CancelGenerationResult = { status: 'accepted' } | { status: 'not_found' };
+
+/**
+ * Looks up the single active (`RESERVED`/`RUNNING`) `Generation` for this conversation (there can
+ * be at most one — Task 3's partial unique index), scoped by `userId` the same IDOR-safe way as
+ * every other conversations-module lookup, and aborts its `AbortController` if one is registered
+ * in-process (see module doc comment for the known multi-instance limitation when one isn't).
+ */
+export async function cancelGeneration(
+  deps: { prisma: PrismaClient; registry: GenerationRegistry },
+  params: { userId: string; conversationId: string },
+): Promise<CancelGenerationResult> {
+  const generation = await deps.prisma.generation.findFirst({
+    where: { conversationId: params.conversationId, userId: params.userId, status: { in: ['RESERVED', 'RUNNING'] } },
+  });
+  if (!generation) {
+    return { status: 'not_found' };
+  }
+
+  deps.registry.get(generation.id)?.abort();
+  return { status: 'accepted' };
+}

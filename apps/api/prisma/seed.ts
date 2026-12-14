@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '@prisma/client';
+import { normalizeEmail } from '../src/lib/email.js';
 
 const PLACEHOLDER_SYSTEM_PROMPT =
   '[PLACEHOLDER: Original-Systemprompt noch nicht eingefügt — ersetzen vor Produktivbetrieb]';
@@ -14,7 +15,13 @@ const PLACEHOLDER_SYSTEM_PROMPT =
  * in place instead of duplicating.
  */
 export async function runSeed(prisma: PrismaClient, opts: { adminEmail: string }): Promise<void> {
-  const { adminEmail } = opts;
+  // Normalized the same way every login-time lookup normalizes an email
+  // (see apps/api/src/lib/email.ts, Task 6) — User.email is a
+  // case-sensitive Postgres @unique column, so storing INITIAL_ADMIN_EMAIL
+  // verbatim (e.g. mixed-case) here while magic-link requests look it up
+  // lowercased would permanently lock the seeded admin out of their own
+  // account.
+  const adminEmail = normalizeEmail(opts.adminEmail);
 
   await prisma.user.upsert({
     where: { email: adminEmail },

@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { SmtpMailer } from './mailer.js';
 
-const MAILPIT_API = 'http://localhost:8025/api/v1';
+// Configurable, not hardcoded to the .env.example defaults — matches
+// compose.yaml's MAILPIT_SMTP_PORT/MAILPIT_UI_PORT env vars, so a dev
+// environment that changed those (to avoid a port collision, per this
+// project's own convention of using non-default ports) doesn't silently
+// fail this test against the wrong Mailpit instance.
+const MAILPIT_SMTP_PORT = Number(process.env.MAILPIT_SMTP_PORT ?? 1025);
+const MAILPIT_UI_PORT = Number(process.env.MAILPIT_UI_PORT ?? 8025);
+const MAILPIT_API = `http://localhost:${MAILPIT_UI_PORT}/api/v1`;
 
 interface MailpitSearchResult {
   messages: Array<{ Subject: string; To: Array<{ Address: string }>; From: { Address: string } }>;
@@ -27,7 +34,7 @@ describe('SmtpMailer (integration against the Mailpit dev stack)', () => {
   it('delivers a real message via SMTP, independently verifiable through Mailpit\'s HTTP API', async () => {
     const mailer = new SmtpMailer({
       smtpHost: 'localhost',
-      smtpPort: 1025,
+      smtpPort: MAILPIT_SMTP_PORT,
       smtpUser: undefined,
       smtpPassword: undefined,
       smtpFrom: 'no-reply@dgta.example',

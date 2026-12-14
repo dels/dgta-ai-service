@@ -52,4 +52,17 @@ describe('seed', () => {
     const globalBudgets = await prisma.usageBudget.count({ where: { scope: 'GLOBAL' } });
     expect(globalBudgets).toBe(1);
   });
+
+  it('normalizes a mixed-case/untrimmed INITIAL_ADMIN_EMAIL (Task 6: User.email lookups are always lowercased/trimmed)', async () => {
+    // Deliberately a fresh runSeed call with a *different* casing/whitespace
+    // of the same already-seeded address (see beforeAll above) — this must
+    // update the existing admin row, not create a second one or throw a
+    // unique-constraint error, and running it twice must stay idempotent.
+    await runSeed(prisma, { adminEmail: '  Admin@DGTA.Example  ' });
+    await runSeed(prisma, { adminEmail: '  Admin@DGTA.Example  ' });
+
+    const admins = await prisma.user.findMany({ where: { role: 'ADMIN' } });
+    expect(admins).toHaveLength(1);
+    expect(admins[0]?.email).toBe('admin@dgta.example');
+  });
 });

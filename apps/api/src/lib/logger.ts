@@ -20,6 +20,16 @@ const REDACT_PATHS = [
   'req.headers.cookie',
   'req.headers.authorization',
   'res.headers["set-cookie"]',
+  // pino-http's default request serializer (pino-std-serializers) adds
+  // req.remoteAddress/req.remotePort from the raw socket — every request
+  // log line would otherwise carry a member's raw IP address at the
+  // default 'info' level, which is exactly the kind of indirectly
+  // identifying data this app's privacy-by-design pattern hashes before
+  // persisting anywhere else (see Task 6's Session.ipHash/AuditLog
+  // metadata.ipHash) — logs get the same treatment, by redaction instead of
+  // hashing since nothing here needs the value back out of a log line.
+  'req.remoteAddress',
+  'req.remotePort',
   'password',
   '*.password',
   'content',

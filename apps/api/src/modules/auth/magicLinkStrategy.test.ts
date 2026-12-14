@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ManualClock } from '../../lib/clock.js';
+import { hashToken } from '../../lib/crypto.js';
+import { normalizeEmail } from '../../lib/email.js';
 import { getTestPrisma, resetTestDb } from '../../test/testPrisma.js';
 import { MagicLinkStrategy } from './magicLinkStrategy.js';
 import type { Mailer } from './mailer.js';
@@ -48,6 +50,19 @@ describe('MagicLinkStrategy', () => {
     expect(msg.text).toContain('http://localhost:5173/auth/verify?token=');
   });
 
+  it('builds a single-slash verify URL even when appUrl has a trailing slash', async () => {
+    const strategyWithTrailingSlash = new MagicLinkStrategy(
+      getTestPrisma(),
+      clock,
+      mailer,
+      'http://localhost:5173/',
+    );
+    await strategyWithTrailingSlash.requestLink(email);
+    const [msg] = mailer.send.mock.calls[0] as [{ text: string }];
+    expect(msg.text).toContain('http://localhost:5173/auth/verify?token=');
+    expect(msg.text).not.toContain('//auth/verify');
+  });
+
   it('normalizes (lowercases/trims) the email before lookup', async () => {
     await strategy.requestLink(`  ${email.toUpperCase()}  `);
     expect(mailer.send).toHaveBeenCalledTimes(1);
@@ -79,6 +94,23 @@ describe('MagicLinkStrategy', () => {
     const failingStrategy = new MagicLinkStrategy(getTestPrisma(), clock, failingMailer, 'http://localhost:5173');
     await expect(failingStrategy.requestLink(email)).resolves.toBeUndefined();
     expect(failingMailer.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs a mailer-send failure with only the hashed email, never the raw address (so an SMTP outage is observable server-side without reopening the enumeration oracle)', async () => {
+    const failingMailer: { send: ReturnType<typeof vi.fn> } & Mailer = {
+      send: vi.fn().mockRejectedValue(new Error('SMTP connection refused')),
+    };
+    const errorSpy = vi.fn();
+    const failingStrategy = new MagicLinkStrategy(getTestPrisma(), clock, failingMailer, 'http://localhost:5173', {
+      error: errorSpy,
+    });
+
+    await failingStrategy.requestLink(email);
+
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    const loggedPayload = JSON.stringify(errorSpy.mock.calls[0]);
+    expect(loggedPayload).toContain(hashToken(normalizeEmail(email)));
+    expect(loggedPayload).not.toContain(email);
   });
 
   it('verify() resolves the correct userId for a valid, unexpired, unconsumed token', async () => {

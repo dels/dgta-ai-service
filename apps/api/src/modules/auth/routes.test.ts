@@ -38,6 +38,22 @@ function setCookieHeaders(res: request.Response): string[] {
   return typeof raw === 'string' ? [raw] : [];
 }
 
+/**
+ * Builds a `Cookie:` request header value from a set of `Set-Cookie`
+ * response header values (keeping only each cookie's `name=value` pair).
+ * Used instead of `supertest.agent(...)`'s automatic cookie jar for every
+ * multi-request test below: that jar evaluates a cookie's `Expires`
+ * attribute against the REAL wall clock, so a `ManualClock` fixed at any
+ * date other than "right now" would silently have its cookie dropped by the
+ * jar before the next request — caught empirically while first writing this
+ * test with `request.agent`. Carrying cookies by hand keeps every test here
+ * on a fully deterministic injected `Clock`, per this project's "never rely
+ * on a real clock in tests" rule.
+ */
+function cookieHeaderFrom(cookies: string[]): string {
+  return cookies.map((c) => c.split(';')[0]).join('; ');
+}
+
 /** Extracts the magic-link token from the plain-text mail body (see magicLinkStrategy.test.ts's extractToken for why `text`, not `html`). */
 function extractToken(text: string): string {
   const match = text.match(/http:\/\/[^\s"'<>]+/);
@@ -50,17 +66,7 @@ function extractToken(text: string): string {
 function appWith(opts: { mailer?: Mailer; clock?: ManualClock } = {}) {
   return createApp({
     env: testEnv(),
-    // Real current time by default — several tests below rely on
-    // supertest's `request.agent`, whose cookie jar evaluates a cookie's
-    // `Expires` attribute against the REAL wall clock, not this app's
-    // injected Clock. A ManualClock fixed at a date far in the past (e.g.
-    // 2026-01-01 while the real test run date is later) would compute a
-    // past `Expires`, and the agent's cookie jar would then silently drop
-    // the cookie as already-expired before ever sending it back — this was
-    // caught empirically while writing the full magic-link cycle test
-    // below, not hypothesized. Only the one test that doesn't touch cookies
-    // (the AuditLog-timestamp test) passes an explicit fixed-past clock.
-    clock: opts.clock ?? new ManualClock(new Date()),
+    clock: opts.clock ?? new ManualClock(new Date('2026-01-01T00:00:00Z')),
     prisma: getTestPrisma(),
     mailer: opts.mailer ?? fakeMailer(),
   });
@@ -130,8 +136,13 @@ describe('POST /api/auth/magic-link', () => {
     const responses = await Promise.all(
       Array.from({ length: 10 }, () => request(app).post('/api/auth/magic-link').send({ email })),
     );
+    // Only asserting *some* 429 shows up: with all 10 requests fired
+    // concurrently, the insert-then-count check means every response COULD
+    // legitimately be 429 (all 10 AuditLog inserts can land before any
+    // count() runs) — asserting "some 202" too would be a flaky assertion on
+    // request scheduling, not on the rate limiter. The sequential test right
+    // below already proves the 202 path deterministically.
     expect(responses.some((r) => r.status === 429)).toBe(true);
-    expect(responses.some((r) => r.status === 202)).toBe(true);
   });
 
   it('rate-limits by email: exactly the (MAX+1)-th sequential request for the same email is 429', async () => {
@@ -160,8 +171,7 @@ describe('POST /api/auth/magic-link', () => {
   });
 
   it('writes an AuditLog row with a hashed (not raw) email and IP for every attempt, timestamped from the injected Clock', async () => {
-    const clock = new ManualClock(new Date('2026-01-01T00:00:00Z'));
-    const app = appWith({ clock });
+    const app = appWith();
     await request(app).post('/api/auth/magic-link').send({ email: 'audited@test.local' });
 
     const rows = await getTestPrisma().auditLog.findMany({ where: { action: 'auth.magic_link_requested' } });
@@ -194,19 +204,19 @@ describe('requireAuth / CSRF integration on auth endpoints', () => {
 describe('full magic-link cycle: request-link -> verify -> /me -> logout -> /me 401', () => {
   it('request-link -> verify -> cookie-based /me -> logout -> /me 401', async () => {
     const mailer = fakeMailer();
-    const app = appWith({ mailer });
-    const agent = request.agent(app);
+    const clock = new ManualClock(new Date('2026-01-01T00:00:00Z'));
+    const app = appWith({ mailer, clock });
 
     await getTestPrisma().user.create({ data: { email: 'cycle@test.local', role: 'MEMBER', status: 'ACTIVE' } });
 
-    const requestRes = await agent.post('/api/auth/magic-link').send({ email: 'cycle@test.local' });
+    const requestRes = await request(app).post('/api/auth/magic-link').send({ email: 'cycle@test.local' });
     expect(requestRes.status).toBe(202);
     expect(mailer.send).toHaveBeenCalledTimes(1);
 
     const [msg] = mailer.send.mock.calls[0] as [{ text: string }];
     const token = extractToken(msg.text);
 
-    const verifyRes = await agent.post('/api/auth/verify').send({ token });
+    const verifyRes = await request(app).post('/api/auth/verify').send({ token });
     expect(verifyRes.status).toBe(200);
     // Parsing with the shared Zod schema (rather than `expect(...).toEqual({
     // id: expect.any(String), ... })`) both validates the response shape
@@ -227,48 +237,77 @@ describe('full magic-link cycle: request-link -> verify -> /me -> logout -> /me 
     expect(csrfCookie).toBeDefined();
     expect(csrfCookie).not.toContain('HttpOnly');
 
+    const authedCookieHeader = cookieHeaderFrom(cookies);
     const csrfToken = csrfCookie!.split(';')[0]!.split('=')[1]!;
 
     // Re-verifying the same (now-consumed) token must fail.
     const reverifyRes = await request(app).post('/api/auth/verify').send({ token });
     expect(reverifyRes.status).toBe(401);
 
-    const meRes = await agent.get('/api/auth/me');
+    const meRes = await request(app).get('/api/auth/me').set('Cookie', authedCookieHeader);
     expect(meRes.status).toBe(200);
     const me = MeResponseSchema.parse(meRes.body);
     expect(me.email).toBe('cycle@test.local');
     expect(me.role).toBe('MEMBER');
 
     // Logout without the CSRF header is rejected.
-    const logoutNoCsrf = await agent.post('/api/auth/logout');
+    const logoutNoCsrf = await request(app).post('/api/auth/logout').set('Cookie', authedCookieHeader);
     expect(logoutNoCsrf.status).toBe(403);
 
     // Logout with a wrong CSRF header is rejected.
-    const logoutWrongCsrf = await agent.post('/api/auth/logout').set('X-CSRF-Token', 'wrong-token');
+    const logoutWrongCsrf = await request(app)
+      .post('/api/auth/logout')
+      .set('Cookie', authedCookieHeader)
+      .set('X-CSRF-Token', 'wrong-token');
     expect(logoutWrongCsrf.status).toBe(403);
 
     // Logout with the correct CSRF header succeeds and clears the session.
-    const logoutRes = await agent.post('/api/auth/logout').set('X-CSRF-Token', csrfToken);
+    const logoutRes = await request(app)
+      .post('/api/auth/logout')
+      .set('Cookie', authedCookieHeader)
+      .set('X-CSRF-Token', csrfToken);
     expect(logoutRes.status).toBe(204);
 
-    const meAfterLogout = await agent.get('/api/auth/me');
+    const meAfterLogout = await request(app).get('/api/auth/me').set('Cookie', authedCookieHeader);
     expect(meAfterLogout.status).toBe(401);
+  });
+
+  it('a session expires after 30 days (injected Clock advanced, no real waiting): /me returns 401 past that point', async () => {
+    const mailer = fakeMailer();
+    const clock = new ManualClock(new Date('2026-01-01T00:00:00Z'));
+    const app = appWith({ mailer, clock });
+
+    await getTestPrisma().user.create({ data: { email: 'expiring@test.local', role: 'MEMBER', status: 'ACTIVE' } });
+    await request(app).post('/api/auth/magic-link').send({ email: 'expiring@test.local' });
+    const [msg] = mailer.send.mock.calls[0] as [{ text: string }];
+    const token = extractToken(msg.text);
+    const verifyRes = await request(app).post('/api/auth/verify').send({ token });
+    const cookieHeader = cookieHeaderFrom(setCookieHeaders(verifyRes));
+
+    const meBeforeExpiry = await request(app).get('/api/auth/me').set('Cookie', cookieHeader);
+    expect(meBeforeExpiry.status).toBe(200);
+
+    clock.advance(1000 * 60 * 60 * 24 * 31); // 31 days — same app instance, same Clock
+
+    const meAfterExpiry = await request(app).get('/api/auth/me').set('Cookie', cookieHeader);
+    expect(meAfterExpiry.status).toBe(401);
   });
 
   it('a session whose user has since been disabled is treated as unauthenticated and its cookies are cleared', async () => {
     const mailer = fakeMailer();
-    const app = appWith({ mailer });
-    const agent = request.agent(app);
+    const clock = new ManualClock(new Date('2026-01-01T00:00:00Z'));
+    const app = appWith({ mailer, clock });
 
     await getTestPrisma().user.create({ data: { email: 'soon-disabled@test.local', role: 'MEMBER', status: 'ACTIVE' } });
-    await agent.post('/api/auth/magic-link').send({ email: 'soon-disabled@test.local' });
+    await request(app).post('/api/auth/magic-link').send({ email: 'soon-disabled@test.local' });
     const [msg] = mailer.send.mock.calls[0] as [{ text: string }];
     const token = extractToken(msg.text);
-    await agent.post('/api/auth/verify').send({ token });
+    const verifyRes = await request(app).post('/api/auth/verify').send({ token });
+    const cookieHeader = cookieHeaderFrom(setCookieHeaders(verifyRes));
 
     await getTestPrisma().user.update({ where: { email: 'soon-disabled@test.local' }, data: { status: 'DISABLED' } });
 
-    const meRes = await agent.get('/api/auth/me');
+    const meRes = await request(app).get('/api/auth/me').set('Cookie', cookieHeader);
     expect(meRes.status).toBe(401);
     const cookies = setCookieHeaders(meRes);
     expect(cookies.some((c) => c.startsWith('dgta_session=;'))).toBe(true);

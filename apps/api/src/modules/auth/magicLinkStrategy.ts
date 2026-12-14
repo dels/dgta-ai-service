@@ -35,13 +35,22 @@ const noopLogger: MinimalLogger = { error: () => undefined };
 export class MagicLinkStrategy implements AuthStrategy {
   readonly id = 'magic-link';
 
+  private readonly appUrl: string;
+
   constructor(
     private readonly prisma: PrismaClient,
     private readonly clock: Clock,
     private readonly mailer: Mailer,
-    private readonly appUrl: string,
+    appUrl: string,
     private readonly logger: MinimalLogger = noopLogger,
-  ) {}
+  ) {
+    // `AppEnv.appUrl` is only `z.url()`-validated (see env.ts) — it may
+    // legitimately end in a trailing slash (e.g. `http://localhost:5173/`).
+    // Strip it once here so `${this.appUrl}/auth/verify?...` always has
+    // exactly one slash, never `//auth/verify` (which a client-side SPA
+    // router would most likely fail to match).
+    this.appUrl = appUrl.replace(/\/+$/, '');
+  }
 
   async requestLink(email: string): Promise<void> {
     const normalizedEmail = normalizeEmail(email);

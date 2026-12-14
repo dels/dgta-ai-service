@@ -42,7 +42,15 @@ export function createApp(deps: {
   const logger = createLogger(env);
 
   const sessions = new SessionService(prisma, clock);
-  const magicLinkStrategy = new MagicLinkStrategy(prisma, clock, mailer, env.appUrl);
+  // Wrapped (not passed directly): pino's `Logger.error` is overloaded
+  // (`error(msg)` / `error(obj, msg, ...args)`), which doesn't structurally
+  // match MagicLinkStrategy's single-shape `MinimalLogger.error(obj, msg)`
+  // without this adapter — and it's what actually makes a real SMTP outage
+  // observable server-side (the strategy only ever logs `{ emailHash }`,
+  // never the raw address, so this doesn't reintroduce a raw-email log).
+  const magicLinkStrategy = new MagicLinkStrategy(prisma, clock, mailer, env.appUrl, {
+    error: (obj, msg) => logger.error(obj, msg),
+  });
 
   const app = express();
 

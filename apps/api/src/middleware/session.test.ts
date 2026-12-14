@@ -13,7 +13,7 @@ let userId: string;
 
 beforeEach(async () => {
   await resetTestDb();
-  clock = new ManualClock(new Date());
+  clock = new ManualClock(new Date('2026-01-01T00:00:00Z'));
   sessions = new SessionService(getTestPrisma(), clock);
   const user = await getTestPrisma().user.create({
     data: { email: `u-${crypto.randomUUID()}@test.local`, role: 'MEMBER', status: 'ACTIVE' },

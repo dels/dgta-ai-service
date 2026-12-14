@@ -29,6 +29,9 @@ importers:
 
   apps/api:
     dependencies:
+      '@dgta/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
       '@prisma/adapter-pg':
         specifier: 7.10.1
         version: 7.10.1
@@ -83,6 +86,10 @@ importers:
         version: 5.1.2(@types/node@26.6.12)(vite@8.4.2(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
 
   apps/web:
+    dependencies:
+      '@dgta/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
     devDependencies:
       '@playwright/test':
         specifier: 1.66.0

@@ -11,7 +11,9 @@
     "test": "vitest run --passWithNoTests",
     "test:e2e": "playwright test"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@dgta/shared": "workspace:*"
+  },
   "devDependencies": {
     "typescript": "6.0.3",
     "vite": "8.4.2",

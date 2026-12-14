@@ -1,0 +1,83 @@
+import { describe, expect, it } from 'vitest';
+import { encodeSseEvent } from './events.js';
+import { SseStreamParser } from './parser.js';
+
+describe('SseStreamParser', () => {
+  it('parses a single complete frame delivered in one push', () => {
+    const parser = new SseStreamParser();
+    const events = parser.push(encodeSseEvent({ type: 'message.delta', data: { delta: 'a' } }));
+    expect(events).toEqual([{ type: 'message.delta', data: { delta: 'a' } }]);
+  });
+
+  it('buffers a frame split across two pushes and emits it once complete', () => {
+    const parser = new SseStreamParser();
+    const frame = encodeSseEvent({ type: 'message.delta', data: { delta: 'ab' } });
+    const mid = Math.floor(frame.length / 2);
+    expect(parser.push(frame.slice(0, mid))).toEqual([]);
+    expect(parser.push(frame.slice(mid))).toEqual([{ type: 'message.delta', data: { delta: 'ab' } }]);
+  });
+
+  it('parses correctly when the frame is split at every possible byte offset', () => {
+    const events = [
+      { type: 'message.started' as const, data: { messageId: 'm1' } },
+      { type: 'message.delta' as const, data: { delta: 'Hallo Welt' } },
+      { type: 'message.completed' as const, data: { messageId: 'm1', content: 'Hallo Welt' } },
+    ];
+    const fullStream = events.map(encodeSseEvent).join('');
+    for (let offset = 0; offset <= fullStream.length; offset++) {
+      const parser = new SseStreamParser();
+      const first = parser.push(fullStream.slice(0, offset));
+      const second = parser.push(fullStream.slice(offset));
+      expect([...first, ...second]).toEqual(events);
+    }
+  });
+
+  it('parses correctly when the frame is split at every possible byte offset for non-ASCII payloads', () => {
+    const events = [
+      { type: 'message.started' as const, data: { messageId: 'm1' } },
+      { type: 'message.delta' as const, data: { delta: 'Grüße' } },
+      { type: 'message.delta' as const, data: { delta: ' Welt 👋' } },
+      { type: 'message.completed' as const, data: { messageId: 'm1', content: 'Grüße Welt 👋' } },
+    ];
+    const fullStream = events.map(encodeSseEvent).join('');
+    for (let offset = 0; offset <= fullStream.length; offset++) {
+      const parser = new SseStreamParser();
+      const first = parser.push(fullStream.slice(0, offset));
+      const second = parser.push(fullStream.slice(offset));
+      expect([...first, ...second]).toEqual(events);
+    }
+  });
+
+  it('parses correctly when the stream is pushed one character at a time', () => {
+    const events = [
+      { type: 'message.started' as const, data: { messageId: 'm1' } },
+      { type: 'message.delta' as const, data: { delta: 'Hallo' } },
+      { type: 'message.delta' as const, data: { delta: ' Welt' } },
+      { type: 'message.completed' as const, data: { messageId: 'm1', content: 'Hallo Welt' } },
+    ];
+    const fullStream = events.map(encodeSseEvent).join('');
+    const parser = new SseStreamParser();
+    const received: unknown[] = [];
+    for (const char of fullStream) {
+      received.push(...parser.push(char));
+    }
+    expect(received).toEqual(events);
+  });
+
+  it('ignores heartbeat comment lines (": ping") without emitting an event', () => {
+    const parser = new SseStreamParser();
+    expect(parser.push(': ping\n\n')).toEqual([]);
+  });
+
+  it('throws on a complete frame whose data fails schema validation', () => {
+    const parser = new SseStreamParser();
+    expect(() => parser.push('event: message.delta\ndata: {"wrongField":1}\n\n')).toThrow();
+  });
+
+  it('recovers after a bad frame: a subsequent valid frame still parses', () => {
+    const parser = new SseStreamParser();
+    expect(() => parser.push('event: message.delta\ndata: {"wrongField":1}\n\n')).toThrow();
+    const events = parser.push(encodeSseEvent({ type: 'message.delta', data: { delta: 'ok' } }));
+    expect(events).toEqual([{ type: 'message.delta', data: { delta: 'ok' } }]);
+  });
+});

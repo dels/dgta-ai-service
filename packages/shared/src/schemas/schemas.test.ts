@@ -1,0 +1,130 @@
+import { describe, expect, it } from 'vitest';
+import { ProblemDetailsSchema } from './errors.js';
+import { MeResponseSchema, RequestMagicLinkSchema } from './auth.js';
+import { AssistantSummarySchema } from './assistant.js';
+import { CreateConversationSchema, SendMessageSchema } from './conversation.js';
+
+describe('ProblemDetailsSchema', () => {
+  it('accepts the minimal required shape', () => {
+    expect(ProblemDetailsSchema.parse({ type: 'about:blank', title: 'Internal Server Error', status: 500 })).toEqual({
+      type: 'about:blank',
+      title: 'Internal Server Error',
+      status: 500,
+    });
+  });
+
+  it('accepts the optional detail and instance fields', () => {
+    const problem = { type: 'about:blank', title: 'Not Found', status: 404, detail: 'No such thing', instance: '/x/1' };
+    expect(ProblemDetailsSchema.parse(problem)).toEqual(problem);
+  });
+
+  it('rejects a missing required field', () => {
+    expect(() => ProblemDetailsSchema.parse({ type: 'about:blank', status: 500 })).toThrow();
+  });
+});
+
+describe('RequestMagicLinkSchema', () => {
+  it('accepts a valid email', () => {
+    expect(RequestMagicLinkSchema.parse({ email: 'member@example.test' })).toEqual({ email: 'member@example.test' });
+  });
+
+  it('rejects a non-email string', () => {
+    expect(() => RequestMagicLinkSchema.parse({ email: 'not-an-email' })).toThrow();
+  });
+});
+
+describe('MeResponseSchema', () => {
+  it('accepts the MEMBER role', () => {
+    const me = { id: 'u1', email: 'member@example.test', role: 'MEMBER' as const };
+    expect(MeResponseSchema.parse(me)).toEqual(me);
+  });
+
+  it('accepts the ADMIN role', () => {
+    const me = { id: 'u1', email: 'admin@example.test', role: 'ADMIN' as const };
+    expect(MeResponseSchema.parse(me)).toEqual(me);
+  });
+
+  it('rejects a role outside the enum', () => {
+    expect(() => MeResponseSchema.parse({ id: 'u1', email: 'a@example.test', role: 'SUPERADMIN' })).toThrow();
+  });
+});
+
+describe('AssistantSummarySchema', () => {
+  it('accepts a full assistant summary, including an empty conversationStarters array', () => {
+    const assistant = {
+      slug: 'dgta',
+      name: 'DGTA',
+      description: 'Der digitale Assistent',
+      welcomeMessage: 'Willkommen',
+      conversationStarters: [] as string[],
+    };
+    expect(AssistantSummarySchema.parse(assistant)).toEqual(assistant);
+  });
+
+  it('rejects a missing required field', () => {
+    expect(() =>
+      AssistantSummarySchema.parse({ slug: 'dgta', name: 'DGTA', description: 'x', conversationStarters: [] }),
+    ).toThrow();
+  });
+});
+
+describe('CreateConversationSchema', () => {
+  it('defaults isTemporary to false when omitted', () => {
+    expect(CreateConversationSchema.parse({ assistantSlug: 'dgta' })).toEqual({
+      assistantSlug: 'dgta',
+      isTemporary: false,
+    });
+  });
+
+  it('accepts an explicit isTemporary: true', () => {
+    expect(CreateConversationSchema.parse({ assistantSlug: 'dgta', isTemporary: true })).toEqual({
+      assistantSlug: 'dgta',
+      isTemporary: true,
+    });
+  });
+});
+
+describe('SendMessageSchema', () => {
+  const idempotencyKey = crypto.randomUUID();
+
+  it('rejects empty content (below the 1-char minimum)', () => {
+    expect(() => SendMessageSchema.parse({ content: '', idempotencyKey })).toThrow();
+  });
+
+  it('accepts content at the 1-char minimum', () => {
+    const parsed = SendMessageSchema.parse({ content: 'a', idempotencyKey });
+    expect(parsed.content).toBe('a');
+  });
+
+  it('accepts content at the 8000-char maximum', () => {
+    const content = 'a'.repeat(8000);
+    const parsed = SendMessageSchema.parse({ content, idempotencyKey });
+    expect(parsed.content).toBe(content);
+  });
+
+  it('rejects content over the 8000-char maximum', () => {
+    const content = 'a'.repeat(8001);
+    expect(() => SendMessageSchema.parse({ content, idempotencyKey })).toThrow();
+  });
+
+  it('rejects a non-UUID idempotencyKey', () => {
+    expect(() => SendMessageSchema.parse({ content: 'hi', idempotencyKey: 'not-a-uuid' })).toThrow();
+  });
+
+  it('accepts an optional history array for a temporary conversation', () => {
+    const history = [{ role: 'user' as const, content: 'hi' }, { role: 'assistant' as const, content: 'hello' }];
+    const parsed = SendMessageSchema.parse({ content: 'next', idempotencyKey, history });
+    expect(parsed.history).toEqual(history);
+  });
+
+  it('rejects a history entry with a role outside the enum', () => {
+    expect(() =>
+      SendMessageSchema.parse({ content: 'hi', idempotencyKey, history: [{ role: 'system', content: 'x' }] }),
+    ).toThrow();
+  });
+
+  it('omits history when not provided', () => {
+    const parsed = SendMessageSchema.parse({ content: 'hi', idempotencyKey });
+    expect(parsed.history).toBeUndefined();
+  });
+});

@@ -245,7 +245,7 @@ describe('OpenAIProvider', () => {
   });
 
   it('maps response.incomplete the same way as response.completed (partial content is still billed)', async () => {
-    const { fakeFetch } = createFakeFetch([
+    const { fakeFetch, calls } = createFakeFetch([
       () =>
         sseResponse([
           deltaFrame('Teil'),
@@ -259,6 +259,7 @@ describe('OpenAIProvider', () => {
     const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch });
     const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
     expect(events.at(-1)).toMatchObject({ type: 'completed', content: 'Teil' });
+    expect(calls).toHaveLength(1);
   });
 
   it('maps a 429 response to an error event with code "rate_limited" after exhausting retries', async () => {
@@ -464,6 +465,31 @@ describe('OpenAIProvider', () => {
     expect(calls).toHaveLength(1);
   }, 5_000);
 
+  it('does not trip the inactivity timeout just because this generator\'s own consumer is slow to pull the next event', async () => {
+    // All frames are already buffered and ready the instant the fake fetch responds — the
+    // only delay in this test is how long *we* (the consumer) wait between calling
+    // `iterator.next()`. If the timer were (incorrectly) re-armed right before `yield`
+    // rather than right before `await iterator.next()`, this consumer-side delay alone
+    // would trip a 50ms timeoutMs and this test would observe a spurious `timeout` error
+    // instead of `completed`.
+    const { fakeFetch, calls } = createFakeFetch([
+      () => sseResponse([deltaFrame('a'), deltaFrame('b'), completedFrame({ outputText: 'ab', outputTokens: 2 })]),
+    ]);
+    const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch, timeoutMs: 50 });
+    const iterator = provider.streamResponse(SAMPLE_REQUEST)[Symbol.asyncIterator]();
+
+    const events: AIStreamEvent[] = [];
+    let result = await iterator.next();
+    while (!result.done) {
+      events.push(result.value);
+      await new Promise((resolve) => setTimeout(resolve, 150)); // slow consumer, well over timeoutMs
+      result = await iterator.next();
+    }
+
+    expect(events.at(-1)).toMatchObject({ type: 'completed', content: 'ab' });
+    expect(calls).toHaveLength(1);
+  }, 5_000);
+
   it('aborts the underlying request if the consumer stops pulling right after "started" (early return/break, no AbortSignal involved)', async () => {
     // Regression test: `streamResponse`'s per-attempt AbortController must be aborted in a
     // `finally` reached by the consumer's own early exit, not only by an explicit
@@ -518,6 +544,7 @@ describe('OpenAIProvider', () => {
     await collect(provider.streamResponse({ ...SAMPLE_REQUEST, knowledgeVectorStoreId: 'vs_123' }));
     await collect(provider.streamResponse(SAMPLE_REQUEST));
 
+    expect(calls).toHaveLength(2);
     expect(calls[0]?.bodyJson).toMatchObject({ tools: [{ type: 'file_search', vector_store_ids: ['vs_123'] }] });
     expect(calls[1]?.bodyJson).not.toHaveProperty('tools');
   });
@@ -556,7 +583,7 @@ describe('OpenAIProvider', () => {
   });
 
   it('maps a response.failed event to a provider_error (or rate_limited, per its error code)', async () => {
-    const { fakeFetch } = createFakeFetch([
+    const { fakeFetch, calls } = createFakeFetch([
       () =>
         sseResponse([
           {
@@ -579,6 +606,7 @@ describe('OpenAIProvider', () => {
       code: 'provider_error',
       message: 'Something went wrong upstream.',
     });
+    expect(calls).toHaveLength(1); // server_error is not transient/retryable
   });
 
   it('retries a stream-level response.failed with a rate_limit_exceeded code, the same as an HTTP 429, when no delta has been emitted yet', async () => {

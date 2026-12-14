@@ -1,3 +1,4 @@
+import { STATUS_CODES } from 'node:http';
 import type { ErrorRequestHandler } from 'express';
 
 /**
@@ -134,13 +135,14 @@ function exposedHttpErrorStatus(err: unknown): number | undefined {
   return undefined;
 }
 
+/**
+ * RFC 9457 says that with `type: 'about:blank'`, `title` SHOULD be the
+ * generic status-code phrase (e.g. "Payload Too Large" for 413). `node:http`
+ * already maintains that exact mapping — reuse it instead of hand-rolling a
+ * partial switch that would otherwise miss statuses this app doesn't happen
+ * to have a test for yet (e.g. 415 Unsupported Media Type, which body-parser
+ * can also emit for a bad charset/encoding).
+ */
 function httpErrorTitle(status: number): string {
-  switch (status) {
-    case 400:
-      return 'Bad Request';
-    case 413:
-      return 'Payload Too Large';
-    default:
-      return 'Bad Request';
-  }
+  return STATUS_CODES[status] ?? 'Bad Request';
 }

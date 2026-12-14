@@ -53,10 +53,16 @@ const app = createApp({ env, clock, prisma });
 // (see express/lib/application.js: `server.once('error', done)`, same
 // `done` passed to `.listen()`). So this same callback fires on a genuine
 // bind failure too, with the error as its first argument — it must check
-// for that explicitly, or it logs a false "listening" on failure (confirmed
-// empirically: a bind failure still printed "HTTP server listening", and
-// the process then exited 0 on the next SIGTERM, which a process manager
-// would read as a clean shutdown, not a failed boot).
+// for that explicitly, or it logs a false "listening" on failure. Confirmed
+// empirically: before this `if (err) return` check existed, a bind failure
+// (e.g. a second instance started against a port the first already holds)
+// still printed "HTTP server listening", and — with nothing left on the
+// event loop after the failed bind — the process then exited 0 on its own
+// within about a second, with no signal involved. That is worse than a
+// merely misleading log line: a restart-on-failure policy (systemd
+// `Restart=on-failure`, compose `restart: on-failure`) reads exit code 0 as
+// success and never restarts, so the service would be down with no error
+// anywhere.
 const server = app.listen(env.port, (err) => {
   if (err) {
     return;
@@ -65,8 +71,12 @@ const server = app.listen(env.port, (err) => {
 });
 
 // Covers the same bind failure (the callback above only returns early and
-// logs nothing further) plus any later runtime 'error' event on the server
-// that Express's own once-wrapped listener would otherwise leave unhandled.
+// logs nothing further) plus a genuinely later runtime 'error' event: after
+// a successful listen, Express's `server.once('error', done)` is still
+// registered and still consumes the *first* such event silently (`done` was
+// already invoked once, by the 'listening' event, so the `once()` wrapper
+// is now a no-op) — without this handler, that first later error would
+// otherwise be swallowed with no log and no crash.
 attachListenErrorHandler({ server, logger, exit: (code) => process.exit(code) });
 
 const { shutdown } = createGracefulShutdown({

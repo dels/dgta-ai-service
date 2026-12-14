@@ -21,17 +21,22 @@ interface MinimalFatalLogger {
  * two-process repro: starting a second process on a port already held by a
  * live first process) that *before* that check was added, the callback
  * logged a misleading "HTTP server listening" on a real `EADDRINUSE`
- * failure, and the process then exited **0** on the next shutdown signal —
- * which a process manager reads as a clean shutdown, not a failed boot.
+ * failure, and — with nothing left on the event loop after the failed bind
+ * — the process then exited **0** on its own within about a second, no
+ * signal involved. A restart-on-failure policy (systemd `Restart=on-failure`,
+ * compose `restart: on-failure`) reads exit code 0 as success and never
+ * restarts, so that failure mode leaves the service down with no error
+ * anywhere.
  *
- * This handler is attached in addition to that check, for two reasons:
- * because Express's `once()`-wrapping means a genuine late runtime error
- * (after the server is already listening successfully) would otherwise have
- * no listener at all, and as defense-in-depth for the boot-time case itself
- * — it logs the failure with full error context at `fatal` level and exits
- * deliberately with a nonzero code, rather than leaving the process either
- * silently misreporting its own health or, in the no-listener case, crashing
- * with an unhandled `'error'` event and no application-level explanation.
+ * This handler is attached in addition to that check, to cover a genuinely
+ * later runtime `'error'` event (after the server is already listening
+ * successfully): Express's `server.once('error', done)` registration is
+ * still sitting on the server at that point, and `done` has already fired
+ * once (for the earlier 'listening' event), so its `once()` wrapper is now
+ * inert — the *first* such later error would otherwise be silently
+ * swallowed, with no log line and no crash. This handler logs it at `fatal`
+ * with full error context and exits deliberately with a nonzero code
+ * instead.
  */
 export function attachListenErrorHandler(deps: {
   server: ServerWithErrorEvent;

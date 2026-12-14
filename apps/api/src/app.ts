@@ -12,6 +12,7 @@ import { sessionMiddleware } from './middleware/session.js';
 import type { Mailer } from './modules/auth/mailer.js';
 import { SmtpMailer } from './modules/auth/mailer.js';
 import { MagicLinkStrategy } from './modules/auth/magicLinkStrategy.js';
+import type { OidcStrategy } from './modules/auth/oidcStrategy.js';
 import { createAuthRouter } from './modules/auth/routes.js';
 import { SessionService } from './modules/auth/sessionService.js';
 import { createHealthRouter } from './modules/health/routes.js';
@@ -30,16 +31,36 @@ import { createHealthRouter } from './modules/health/routes.js';
  * `SmtpMailer` does not open a network connection by itself (nodemailer's
  * transport is lazy), so this stays safe to do unconditionally even in
  * tests that never send mail.
+ *
+ * `oidcStrategy` (Task 7): optional, and — unlike `mailer` — NOT defaulted
+ * here, because constructing one requires an async OIDC discovery call
+ * (`OidcStrategy.init()`) and `createApp` itself must stay synchronous (the
+ * interface every earlier task's test already relies on). When
+ * `env.authMode === 'oidc'`, the caller (`server.ts` for the real process,
+ * or a test pointed at a mock IdP) is responsible for constructing AND
+ * `await`ing `init()` on an `OidcStrategy` before calling `createApp` —
+ * calling it with `authMode === 'oidc'` and no `oidcStrategy` throws
+ * immediately below, rather than silently booting with OIDC routes that
+ * would 404 like magic-link mode's absence of them (a configuration bug,
+ * not an intentional mode).
  */
 export function createApp(deps: {
   env: AppEnv;
   clock: Clock;
   prisma: PrismaClient;
   mailer?: Mailer;
+  oidcStrategy?: OidcStrategy;
 }): express.Express {
   const { env, clock, prisma } = deps;
   const mailer = deps.mailer ?? new SmtpMailer(env);
   const logger = createLogger(env);
+
+  if (env.authMode === 'oidc' && !deps.oidcStrategy) {
+    throw new Error(
+      'createApp: env.authMode is "oidc" but no oidcStrategy was provided — construct one and ' +
+        'await its init() before calling createApp (see server.ts).',
+    );
+  }
 
   const sessions = new SessionService(prisma, clock);
   // Wrapped (not passed directly): pino's `Logger.error` is overloaded
@@ -113,7 +134,17 @@ export function createApp(deps: {
       exemptPaths: ['/auth/magic-link', '/auth/verify'],
     }),
   );
-  app.use('/api/auth', createAuthRouter({ prisma, clock, env, magicLinkStrategy, sessions }));
+  app.use(
+    '/api/auth',
+    createAuthRouter({
+      prisma,
+      clock,
+      env,
+      magicLinkStrategy,
+      sessions,
+      ...(deps.oidcStrategy !== undefined ? { oidcStrategy: deps.oidcStrategy } : {}),
+    }),
+  );
 
   // Error-handling middleware must be registered last.
   app.use(problemDetailsMiddleware());

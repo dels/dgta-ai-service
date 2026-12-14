@@ -24,6 +24,7 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { OidcStrategy } from './modules/auth/oidcStrategy.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRootEnvFile = path.resolve(here, '..', '..', '..', '.env');
@@ -46,7 +47,36 @@ const logger = createLogger(env);
 const prisma = getPrisma(env);
 const clock = new SystemClock();
 
-const app = createApp({ env, clock, prisma });
+// `createApp` itself stays synchronous (see app.ts's comment), so OIDC
+// discovery — an async call — happens here instead, before createApp is
+// invoked. `env.ts`'s production-only refinement doesn't enforce these
+// three fields outside production, so a dev/test environment could set
+// AUTH_MODE=oidc with them unset — fail loudly here rather than letting
+// discovery throw a less obvious error deeper inside openid-client.
+let oidcStrategy: OidcStrategy | undefined;
+if (env.authMode === 'oidc') {
+  if (!env.oidcIssuer || !env.oidcClientId || !env.oidcClientSecret) {
+    throw new Error(
+      'AUTH_MODE=oidc requires OIDC_ISSUER, OIDC_CLIENT_ID, and OIDC_CLIENT_SECRET to all be set.',
+    );
+  }
+
+  const { OidcStrategy } = await import('./modules/auth/oidcStrategy.js');
+  oidcStrategy = new OidcStrategy(
+    prisma,
+    clock,
+    {
+      issuer: env.oidcIssuer,
+      clientId: env.oidcClientId,
+      clientSecret: env.oidcClientSecret,
+      redirectUri: `${env.appUrl.replace(/\/+$/, '')}/api/auth/oidc/callback`,
+    },
+    { error: (obj, msg) => logger.error(obj, msg) },
+  );
+  await oidcStrategy.init();
+}
+
+const app = createApp({ env, clock, prisma, ...(oidcStrategy !== undefined ? { oidcStrategy } : {}) });
 
 // Express 5's app.listen(port, callback) wraps `callback` with `once()` and
 // registers it as *both* the 'listening' handler and the 'error' handler

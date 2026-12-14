@@ -1,11 +1,14 @@
 import { MeResponseSchema } from '@dgta/shared';
 import request from 'supertest';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../app.js';
 import { ManualClock } from '../../lib/clock.js';
+import { loginAsTestUser, startMockOidcProvider } from '../../test/mockOidcProvider.js';
 import { testEnv } from '../../test/testEnv.js';
 import { getTestPrisma, resetTestDb } from '../../test/testPrisma.js';
 import type { Mailer } from './mailer.js';
+import { OIDC_STATE_COOKIE_NAME } from './oidcStateCookie.js';
+import { OidcStrategy } from './oidcStrategy.js';
 import { MAGIC_LINK_RATE_LIMIT_MAX } from './rateLimit.js';
 
 /**
@@ -70,6 +73,46 @@ function appWith(opts: { mailer?: Mailer; clock?: ManualClock } = {}) {
     prisma: getTestPrisma(),
     mailer: opts.mailer ?? fakeMailer(),
   });
+}
+
+/** Every mock IdP started by `oidcAppWith` below, stopped in `afterEach`. */
+let mockIdpsToStop: Array<Awaited<ReturnType<typeof startMockOidcProvider>>> = [];
+
+afterEach(async () => {
+  await Promise.all(mockIdpsToStop.map((idp) => idp.stop()));
+  mockIdpsToStop = [];
+});
+
+/**
+ * Builds a `createApp({ ..., authMode: 'oidc' })` instance wired to a fresh
+ * mock IdP (not the default magic-link `appWith()` above). `clock` is
+ * shared between the `OidcStrategy`'s pre-session-cookie TTL math and the
+ * app itself, so a test can advance it to exercise expiry without any real
+ * waiting. The mock IdP this starts is stopped automatically — see
+ * `mockIdpsToStop`/`afterEach` above.
+ */
+async function oidcAppWith(clock: ManualClock = new ManualClock(new Date('2026-01-01T00:00:00Z'))) {
+  const mockIdp = await startMockOidcProvider('http://localhost:5173/api/auth/oidc/callback');
+  mockIdpsToStop.push(mockIdp);
+
+  const strategy = new OidcStrategy(getTestPrisma(), clock, {
+    issuer: mockIdp.issuerUrl,
+    clientId: mockIdp.clientId,
+    clientSecret: mockIdp.clientSecret,
+    redirectUri: mockIdp.redirectUri,
+    allowInsecureRequests: true,
+  });
+  await strategy.init();
+
+  const env = testEnv({
+    AUTH_MODE: 'oidc',
+    OIDC_ISSUER: mockIdp.issuerUrl,
+    OIDC_CLIENT_ID: mockIdp.clientId,
+    OIDC_CLIENT_SECRET: mockIdp.clientSecret,
+  });
+
+  const app = createApp({ env, clock, prisma: getTestPrisma(), oidcStrategy: strategy });
+  return { app, mockIdp, env };
 }
 
 beforeEach(async () => {
@@ -311,5 +354,94 @@ describe('full magic-link cycle: request-link -> verify -> /me -> logout -> /me 
     expect(meRes.status).toBe(401);
     const cookies = setCookieHeaders(meRes);
     expect(cookies.some((c) => c.startsWith('dgta_session=;'))).toBe(true);
+  });
+});
+
+describe('OIDC auth routes', () => {
+  it('GET /api/auth/oidc/login 404s when env.authMode is "magic-link" (the default) — no dead-end UI entry point', async () => {
+    const app = appWith();
+    const res = await request(app).get('/api/auth/oidc/login');
+    expect(res.status).toBe(404);
+  });
+
+  it('GET /api/auth/oidc/callback 404s when env.authMode is "magic-link" (the default)', async () => {
+    const app = appWith();
+    const res = await request(app).get('/api/auth/oidc/callback');
+    expect(res.status).toBe(404);
+  });
+
+  it('in oidc mode, GET /api/auth/oidc/login redirects to the IdP authorization endpoint and sets the pre-session cookie', async () => {
+    const { app, mockIdp } = await oidcAppWith();
+
+    const res = await request(app).get('/api/auth/oidc/login');
+
+    expect(res.status).toBe(302);
+    expect(res.headers['location']).toContain(mockIdp.issuerUrl);
+    const cookies = setCookieHeaders(res);
+    expect(cookies.some((c) => c.startsWith(`${OIDC_STATE_COOKIE_NAME}=`))).toBe(true);
+  });
+
+  it('completes a full OIDC login round trip through the real routes: login -> mock IdP -> callback sets a real session and creates a user', async () => {
+    const { app, mockIdp, env } = await oidcAppWith();
+
+    const loginRes = await request(app).get('/api/auth/oidc/login');
+    const authorizationUrl = loginRes.headers['location'] as string;
+    const preSessionCookie = cookieHeaderFrom(setCookieHeaders(loginRes));
+
+    const { code, returnedState } = await loginAsTestUser(mockIdp.issuerUrl, authorizationUrl);
+
+    const callbackRes = await request(app)
+      .get('/api/auth/oidc/callback')
+      .query({ code, state: returnedState })
+      .set('Cookie', preSessionCookie);
+
+    expect(callbackRes.status).toBe(303);
+    expect(callbackRes.headers['location']).toBe(env.appUrl);
+
+    const sessionCookies = setCookieHeaders(callbackRes);
+    expect(sessionCookies.some((c) => c.startsWith('dgta_session='))).toBe(true);
+    expect(sessionCookies.some((c) => c.startsWith('dgta_csrf='))).toBe(true);
+    // The single-use pre-session cookie must be cleared on the way out.
+    expect(sessionCookies.some((c) => c.startsWith(`${OIDC_STATE_COOKIE_NAME}=;`))).toBe(true);
+
+    const user = await getTestPrisma().user.findFirstOrThrow();
+    expect(user.status).toBe('ACTIVE');
+
+    const meRes = await request(app)
+      .get('/api/auth/me')
+      .set('Cookie', cookieHeaderFrom(sessionCookies));
+    expect(meRes.status).toBe(200);
+  });
+
+  it('callback with no pre-session cookie at all is rejected (400), not treated as a valid but empty login', async () => {
+    const { app } = await oidcAppWith();
+    const res = await request(app).get('/api/auth/oidc/callback').query({ code: 'irrelevant', state: 'irrelevant' });
+    expect(res.status).toBe(400);
+  });
+
+  it('callback with a tampered/garbage pre-session cookie is rejected (400)', async () => {
+    const { app } = await oidcAppWith();
+    const res = await request(app)
+      .get('/api/auth/oidc/callback')
+      .query({ code: 'irrelevant', state: 'irrelevant' })
+      .set('Cookie', `${OIDC_STATE_COOKIE_NAME}=not-a-valid-signed-cookie-value`);
+    expect(res.status).toBe(400);
+  });
+
+  it('callback with an expired pre-session cookie is rejected (400) — injected Clock advanced, no real waiting', async () => {
+    const clock = new ManualClock(new Date('2026-01-01T00:00:00Z'));
+    const { app } = await oidcAppWith(clock);
+
+    const loginRes = await request(app).get('/api/auth/oidc/login');
+    const preSessionCookie = cookieHeaderFrom(setCookieHeaders(loginRes));
+
+    clock.advance(1000 * 60 * 11); // past the 10-minute pre-session TTL
+
+    const callbackRes = await request(app)
+      .get('/api/auth/oidc/callback')
+      .query({ code: 'irrelevant', state: 'irrelevant' })
+      .set('Cookie', preSessionCookie);
+
+    expect(callbackRes.status).toBe(400);
   });
 });

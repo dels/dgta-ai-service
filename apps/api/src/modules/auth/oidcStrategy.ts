@@ -1,0 +1,280 @@
+import * as client from 'openid-client';
+import { Prisma, type PrismaClient } from '@prisma/client';
+import type { Clock } from '../../lib/clock.js';
+import { hashToken } from '../../lib/crypto.js';
+import { normalizeEmail } from '../../lib/email.js';
+import type { AuthStrategy } from './authStrategy.js';
+
+export interface OidcStrategyConfig {
+  issuer: string;
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string;
+  /**
+   * Lets the test-only mock IdP (always `http://127.0.0.1:<port>`) be
+   * discovered without `openid-client`'s default HTTPS-only restriction.
+   * Explicit, never inferred from the issuer URL's scheme, so a
+   * misconfigured production `http://` issuer fails loudly (via
+   * `openid-client` itself refusing the insecure request) instead of
+   * silently being allowed through. A real `env.OIDC_ISSUER` must be
+   * `https://` in production; this flag should never be `true` there.
+   */
+  allowInsecureRequests?: boolean;
+}
+
+export interface MinimalLogger {
+  error: (obj: Record<string, unknown>, msg: string) => void;
+}
+
+const noopLogger: MinimalLogger = { error: () => undefined };
+
+/** Scope requested on every authorization request — `email` so the ID token/userinfo carries the claim this strategy needs to create/find a local `User`. */
+const OIDC_SCOPE = 'openid email';
+
+/**
+ * Prefixes `Membership.provider` with the issuer (not just the literal
+ * string `"oidc"`): a `sub` claim is only guaranteed unique *within* one
+ * issuer (OIDC spec, Core 1.0 §8), so two different identity providers
+ * could coincidentally issue the same `sub` to different people. Binding
+ * the stored provider identifier to this specific issuer keeps the
+ * `(provider, externalId)` uniqueness guarantee meaningful even if this
+ * app's `OIDC_ISSUER` is ever repointed at a different IdP later (the old
+ * provider's memberships stay keyed under the old issuer, never silently
+ * colliding with the new one's `sub` values).
+ */
+function providerIdFor(issuer: string): string {
+  return `oidc:${issuer}`;
+}
+
+function isUniqueConstraintViolationOn(err: unknown, fields: string[]): boolean {
+  if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== 'P2002') {
+    return false;
+  }
+  const target: unknown = err.meta?.['target'];
+  if (Array.isArray(target)) {
+    return fields.every((field) => target.includes(field));
+  }
+  if (typeof target === 'string') {
+    return fields.every((field) => target.includes(field));
+  }
+  return false;
+}
+
+/**
+ * OIDC (OpenID Connect) authorization-code + PKCE login strategy — the
+ * alternative to `MagicLinkStrategy` selected by `env.authMode === 'oidc'`.
+ * One instance is bound to exactly one issuer/client, created once at
+ * startup; `init()` performs discovery once, then `buildAuthorizationUrl`/
+ * `handleCallback` are called per login attempt.
+ *
+ * Unlike magic-link's admin-allow-list model (a `User` row must already
+ * exist and be `ACTIVE` before a link is even sent), a *first-ever* login
+ * for a never-seen `sub` creates a brand-new `User` with `status: 'ACTIVE'`
+ * immediately — OIDC implies the identity provider already vouches for this
+ * person. This is a deliberate, reversible choice: if OIDC ever needs the
+ * same allow-list gate magic-link has, change the one `status: 'ACTIVE'`
+ * literal in `upsertUser` below to `'PENDING'`; nothing else in this file or
+ * the HTTP routes needs to change.
+ */
+export class OidcStrategy implements AuthStrategy {
+  readonly id = 'oidc';
+
+  private config: client.Configuration | undefined;
+
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly clock: Clock,
+    private readonly oidcConfig: OidcStrategyConfig,
+    private readonly logger: MinimalLogger = noopLogger,
+  ) {}
+
+  /** Performs OIDC discovery (`/.well-known/openid-configuration`) once. Must resolve before any other method is called. */
+  async init(): Promise<void> {
+    const server = new URL(this.oidcConfig.issuer);
+    this.config = await client.discovery(
+      server,
+      this.oidcConfig.clientId,
+      this.oidcConfig.clientSecret,
+      undefined,
+      this.oidcConfig.allowInsecureRequests ? { execute: [client.allowInsecureRequests] } : undefined,
+    );
+  }
+
+  private get discoveredConfig(): client.Configuration {
+    if (!this.config) {
+      throw new Error('OidcStrategy.init() must be called (and awaited) before use');
+    }
+    return this.config;
+  }
+
+  async buildAuthorizationUrl(): Promise<{
+    url: string;
+    state: string;
+    nonce: string;
+    codeVerifier: string;
+  }> {
+    const config = this.discoveredConfig;
+
+    // Fresh, unguessable per attempt — reusing any of these across two login
+    // attempts would weaken the CSRF/replay protection they exist for.
+    const codeVerifier = client.randomPKCECodeVerifier();
+    const codeChallenge = await client.calculatePKCECodeChallenge(codeVerifier);
+    const state = client.randomState();
+    const nonce = client.randomNonce();
+
+    const url = client.buildAuthorizationUrl(config, {
+      redirect_uri: this.oidcConfig.redirectUri,
+      scope: OIDC_SCOPE,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+      state,
+      nonce,
+    });
+
+    return { url: url.href, state, nonce, codeVerifier };
+  }
+
+  async handleCallback(params: {
+    code: string;
+    state: string;
+    expectedState: string;
+    nonce: string;
+    codeVerifier: string;
+  }): Promise<{ userId: string }> {
+    const config = this.discoveredConfig;
+
+    // `openid-client`'s `authorizationCodeGrant` reads the authorization
+    // response from a "current URL" (or a raw Request) rather than taking
+    // individually-named parameters — this strategy's own public interface
+    // intentionally stays HTTP-layer-agnostic (see the route handler in
+    // routes.ts, which is what actually touches `req`), so a synthetic URL
+    // equivalent to the one the browser's real callback GET request would
+    // have produced is reconstructed from `redirectUri` + the values the
+    // route handler already extracted from the real request.
+    //
+    // `iss` is required here because oidc-provider's discovery document
+    // advertises `authorization_response_iss_parameter_supported: true`
+    // (RFC 9207) — `openid-client` then REQUIRES the authorization
+    // response to carry a matching `iss`, or it throws
+    // `response parameter "iss" (issuer) missing` before even checking
+    // `state`. It is supplied from this strategy's own pinned
+    // `oidcConfig.issuer`, not from request input: each `OidcStrategy`
+    // instance is bound to exactly one trusted issuer at construction time
+    // (there is no multi-issuer routing for one instance to be confused
+    // about), so this carries the same mix-up-attack protection RFC 9207's
+    // check exists for, without needing to extend this method's public
+    // parameter list for a value this strategy already knows.
+    const currentUrl = new URL(this.oidcConfig.redirectUri);
+    currentUrl.searchParams.set('code', params.code);
+    currentUrl.searchParams.set('state', params.state);
+    currentUrl.searchParams.set('iss', this.oidcConfig.issuer);
+
+    // `expectedState`/`expectedNonce` checks below are `openid-client`'s own
+    // — it compares `currentUrl`'s `state` against `checks.expectedState`
+    // (throwing on any mismatch, including the deliberately-tampered-state
+    // test case) and validates the ID token's `nonce` against
+    // `checks.expectedNonce`. The ID token's signature, `iss`, `aud`, and
+    // `exp`/`iat` are ALSO validated automatically by this same call
+    // (confirmed from `oauth4webapi`'s `processAuthorizationCodeResponse`/
+    // `validateAuthResponse`, which `openid-client` 6.9.1 wraps) — none of
+    // that is re-implemented here.
+    const tokens = await client.authorizationCodeGrant(config, currentUrl, {
+      pkceCodeVerifier: params.codeVerifier,
+      expectedState: params.expectedState,
+      expectedNonce: params.nonce,
+      idTokenExpected: true,
+    });
+
+    const claims = tokens.claims();
+    if (!claims) {
+      throw new Error('OIDC callback did not include an ID token');
+    }
+
+    const sub = claims.sub;
+    let email = typeof claims.email === 'string' ? claims.email : undefined;
+
+    // oidc-provider (like many real IdPs) defaults `conformIdTokenClaims:
+    // true`, which keeps scope-requested claims like `email` out of the
+    // authorization-code-flow ID token and only returns them from the
+    // userinfo endpoint — fall back to it rather than assuming every IdP
+    // puts `email` directly in the ID token.
+    if (email === undefined) {
+      const userInfo = await client.fetchUserInfo(config, tokens.access_token, sub);
+      const userInfoEmail: unknown = userInfo['email'];
+      email = typeof userInfoEmail === 'string' ? userInfoEmail : undefined;
+    }
+
+    if (email === undefined) {
+      throw new Error('OIDC identity provider did not return an email claim for this user');
+    }
+
+    return this.upsertUser(sub, normalizeEmail(email));
+  }
+
+  private async upsertUser(sub: string, email: string): Promise<{ userId: string }> {
+    const provider = providerIdFor(this.oidcConfig.issuer);
+
+    const existing = await this.prisma.membership.findUnique({
+      where: { provider_externalId: { provider, externalId: sub } },
+      include: { user: true },
+    });
+
+    if (existing) {
+      // Same no-re-enabling-on-login rule as magic-link's `verify()`: a
+      // disabled member's external identity must not silently regain
+      // access just by completing the IdP's login flow again.
+      if (existing.user.status !== 'ACTIVE') {
+        throw new Error('This account has been disabled.');
+      }
+      await this.prisma.user.update({
+        where: { id: existing.userId },
+        data: { lastLoginAt: this.clock.now() },
+      });
+      return { userId: existing.userId };
+    }
+
+    const now = this.clock.now();
+    try {
+      const user = await this.prisma.user.create({
+        data: {
+          email,
+          status: 'ACTIVE',
+          createdAt: now,
+          updatedAt: now,
+          lastLoginAt: now,
+          membership: {
+            create: { provider, externalId: sub, createdAt: now, updatedAt: now },
+          },
+        },
+      });
+      return { userId: user.id };
+    } catch (err) {
+      // Two concurrent first-logins for the same external identity racing
+      // each other on the `(provider, externalId)` unique constraint: the
+      // loser re-reads rather than erroring, since the winner's row is the
+      // correct outcome either way.
+      if (isUniqueConstraintViolationOn(err, ['provider', 'externalId'])) {
+        const membership = await this.prisma.membership.findUniqueOrThrow({
+          where: { provider_externalId: { provider, externalId: sub } },
+        });
+        return { userId: membership.userId };
+      }
+
+      // A P2002 on `User.email` means this email already belongs to a
+      // different local account (an existing magic-link member, or the
+      // seeded admin) — auto-linking this OIDC identity to that account by
+      // email match alone would be an account-takeover vector (anyone who
+      // can get that address registered at the IdP could silently take
+      // over the existing local account), so this fails closed instead of
+      // linking. See task-7-report.md's "account-linking" note: this is a
+      // deliberate open product decision, not an oversight.
+      if (isUniqueConstraintViolationOn(err, ['email'])) {
+        this.logger.error(
+          { emailHash: hashToken(email) },
+          'OIDC login email collides with an existing local account; rejecting rather than auto-linking',
+        );
+      }
+      throw err;
+    }
+  }
+}

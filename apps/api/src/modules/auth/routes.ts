@@ -10,6 +10,13 @@ import { ProblemDetailsError } from '../../lib/errors.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
 import { CSRF_COOKIE_NAME, SESSION_COOKIE_NAME } from '../../middleware/session.js';
 import type { MagicLinkStrategy } from './magicLinkStrategy.js';
+import type { OidcStrategy } from './oidcStrategy.js';
+import {
+  decodeOidcStateCookie,
+  encodeOidcStateCookie,
+  OIDC_PRE_SESSION_TTL_MS,
+  OIDC_STATE_COOKIE_NAME,
+} from './oidcStateCookie.js';
 import { checkMagicLinkRateLimit, EMAIL_HASH_TARGET_TYPE, MAGIC_LINK_REQUESTED_ACTION } from './rateLimit.js';
 import type { SessionService } from './sessionService.js';
 
@@ -18,6 +25,8 @@ export interface AuthRouterDeps {
   clock: Clock;
   env: AppEnv;
   magicLinkStrategy: MagicLinkStrategy;
+  /** Only registered when present — `app.ts` only passes this when `env.authMode === 'oidc'`. */
+  oidcStrategy?: OidcStrategy;
   sessions: SessionService;
 }
 
@@ -156,5 +165,138 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
       .catch(next);
   });
 
+  // Only registered when `deps.oidcStrategy` was supplied (app.ts only does
+  // so when `env.authMode === 'oidc'`) — when it's `undefined` (the default,
+  // magic-link mode), these two paths are simply never added to the router,
+  // so Express 404s them exactly like any other unknown path, rather than
+  // existing-but-erroring for a login method this deployment isn't
+  // configured for (see routes.test.ts's 404 assertion).
+  if (deps.oidcStrategy) {
+    const oidcStrategy = deps.oidcStrategy;
+
+    router.get('/oidc/login', (req, res, next) => {
+      oidcStrategy
+        .buildAuthorizationUrl()
+        .then(({ url, state, nonce, codeVerifier }) => {
+          const expiresAt = new Date(clock.now().getTime() + OIDC_PRE_SESSION_TTL_MS);
+          const cookieValue = encodeOidcStateCookie(env.sessionSecret, {
+            state,
+            nonce,
+            codeVerifier,
+            expiresAt: expiresAt.getTime(),
+          });
+
+          res.cookie(OIDC_STATE_COOKIE_NAME, cookieValue, oidcStateCookieOptions(env, expiresAt));
+          res.redirect(url);
+        })
+        .catch(next);
+    });
+
+    router.get('/oidc/callback', (req, res, next) => {
+      // Single-use regardless of outcome below — a replayed/reused
+      // callback request (the browser's back button, a retried link) must
+      // never be able to complete the same login twice.
+      const cookies = req.cookies as Record<string, string | undefined> | undefined;
+      const rawCookie = cookies?.[OIDC_STATE_COOKIE_NAME];
+      res.clearCookie(OIDC_STATE_COOKIE_NAME, { path: '/api/auth/oidc' });
+
+      if (!rawCookie) {
+        next(
+          new ProblemDetailsError({
+            status: 400,
+            title: 'Bad Request',
+            detail: 'No OIDC login is in progress for this browser.',
+          }),
+        );
+        return;
+      }
+
+      const decoded = decodeOidcStateCookie(env.sessionSecret, rawCookie);
+      if (!decoded) {
+        next(
+          new ProblemDetailsError({
+            status: 400,
+            title: 'Bad Request',
+            detail: 'This OIDC login attempt is invalid.',
+          }),
+        );
+        return;
+      }
+
+      if (decoded.expiresAt <= clock.now().getTime()) {
+        next(
+          new ProblemDetailsError({
+            status: 400,
+            title: 'Bad Request',
+            detail: 'This OIDC login attempt has expired. Please try logging in again.',
+          }),
+        );
+        return;
+      }
+
+      const code = req.query['code'];
+      const state = req.query['state'];
+      if (typeof code !== 'string' || typeof state !== 'string') {
+        next(
+          new ProblemDetailsError({
+            status: 400,
+            title: 'Bad Request',
+            detail: 'The OIDC identity provider did not return the expected code and state parameters.',
+          }),
+        );
+        return;
+      }
+
+      oidcStrategy
+        .handleCallback({
+          code,
+          state,
+          expectedState: decoded.state,
+          nonce: decoded.nonce,
+          codeVerifier: decoded.codeVerifier,
+        })
+        .then(async ({ userId }) => {
+          const userAgent = req.get('user-agent');
+          const ip = req.ip;
+          const created = await sessions.create(userId, {
+            ...(userAgent !== undefined ? { userAgent } : {}),
+            ...(ip !== undefined ? { ip } : {}),
+          });
+
+          res.cookie(SESSION_COOKIE_NAME, created.rawToken, sessionCookieOptions(env, created.expiresAt));
+          res.cookie(
+            CSRF_COOKIE_NAME,
+            issueCsrfToken(created.csrfSecret),
+            csrfCookieOptions(env, created.expiresAt),
+          );
+
+          // This is a top-level browser navigation (the IdP redirected the
+          // browser here directly) — not an SPA fetch() call like
+          // magic-link's `/verify` — so the response must itself be a
+          // redirect into the app, not a JSON body landing in the address
+          // bar.
+          res.redirect(303, env.appUrl);
+        })
+        .catch(next);
+    });
+  }
+
   return router;
+}
+
+/**
+ * httpOnly, `sameSite: 'lax'` (not `'strict'` — the IdP's top-level
+ * redirect back to `/oidc/callback` is itself a cross-site navigation from
+ * the browser's point of view, and `'strict'` would drop the cookie before
+ * the callback route ever saw it), scoped to `/api/auth/oidc` (never needed
+ * outside the two routes that set/read it).
+ */
+function oidcStateCookieOptions(env: AppEnv, expiresAt: Date) {
+  return {
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    secure: env.nodeEnv === 'production',
+    path: '/api/auth/oidc',
+    expires: expiresAt,
+  };
 }

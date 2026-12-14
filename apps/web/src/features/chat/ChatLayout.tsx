@@ -19,7 +19,11 @@ interface ActiveConversationProps {
   pendingFirstMessage?: string;
 }
 
-function ActiveConversation({ conversationId, isTemporary, pendingFirstMessage }: ActiveConversationProps) {
+// Exported (only) so ChatLayout.test.tsx can mount it in isolation under
+// <StrictMode> and assert the pendingFirstMessage-send-once guard above —
+// not part of this module's intended public surface otherwise (ChatLayout
+// itself is the real entry point every other caller should use).
+export function ActiveConversation({ conversationId, isTemporary, pendingFirstMessage }: ActiveConversationProps) {
   const queryClient = useQueryClient();
   const stream = useStreamingMessage(conversationId);
   const history = useConversationMessages(isTemporary ? null : conversationId);
@@ -32,6 +36,7 @@ function ActiveConversation({ conversationId, isTemporary, pendingFirstMessage }
   const [pendingTurns, setPendingTurns] = useState<PendingTurn[]>([]);
   const prevStatusRef = useRef(stream.status);
   const activeTurnKeyRef = useRef<string | undefined>(undefined);
+  const firstMessageSentRef = useRef(false);
 
   const fetchedMessages = useMemo<DisplayMessage[]>(
     () =>
@@ -91,10 +96,43 @@ function ActiveConversation({ conversationId, isTemporary, pendingFirstMessage }
   // whenever the active conversation changes — see ChatLayout below) to send
   // the very first message of a brand-new conversation, once this component
   // (and its freshly-constructed useStreamingMessage instance) actually exists.
+  //
+  // Task 14 fix — found by apps/web/e2e/chat.spec.ts's first real runs
+  // against the actual `vite dev` server (the one test in this plan that
+  // exercises a real browser against development-mode React, where
+  // StrictMode — enabled in main.tsx — is active):
+  //
+  // A bare `useRef` guard alone is NOT enough here, even though it is the
+  // standard fix for most "run exactly once despite StrictMode" effects.
+  // StrictMode's double-invoke is mount → synthetic cleanup → mount again,
+  // all synchronously in the same commit, BEFORE the browser's event loop
+  // gets to run anything else. `useStreamingMessage`'s own unmount effect
+  // aborts whatever fetch is currently in flight (correct, desirable
+  // behavior for a real navigation-away) — so calling `handleSend`
+  // synchronously from THIS effect's first invocation starts a fetch that
+  // the synthetic cleanup then immediately aborts, and a ref guard alone
+  // only prevents the second invocation from *retrying* it, leaving the
+  // turn permanently cancelled with no content (dropped entirely by
+  // `resolvePendingTurn`'s empty-cancelled-turn rule — observed as the
+  // conversation silently never sending its first message at all).
+  //
+  // Deferring the actual send past the current synchronous tick (via a 0ms
+  // `setTimeout`, cleared by this effect's own cleanup) sidesteps this: the
+  // synthetic mount's timeout is always cancelled before it fires, so only
+  // the real, surviving mount's timeout ever actually calls `handleSend` —
+  // by which point React's StrictMode dance has already fully settled and
+  // there is no further synthetic cleanup left to race against.
   useEffect(() => {
-    if (pendingFirstMessage) {
-      handleSend(pendingFirstMessage);
+    if (!pendingFirstMessage) {
+      return undefined;
     }
+    const timeoutId = setTimeout(() => {
+      if (!firstMessageSentRef.current) {
+        firstMessageSentRef.current = true;
+        handleSend(pendingFirstMessage);
+      }
+    }, 0);
+    return () => clearTimeout(timeoutId);
     // Deliberately run only once per mount — this component is remounted
     // (key={conversationId}) whenever the active conversation changes, so
     // `pendingFirstMessage` is only ever meant to fire for the mount that

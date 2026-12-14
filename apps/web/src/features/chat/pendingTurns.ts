@@ -22,30 +22,49 @@ export type StreamOutcome = 'completed' | 'cancelled' | 'error';
 /**
  * Resolves the turn identified by `turnKey` once its stream reaches a
  * terminal status. Pure (no React, no I/O) so it can be unit-tested
- * directly — this is the exact logic a real browser session caught a bug
- * in (see Task 13's report): the original version only ever handled
- * `'completed'`, which left a `'cancelled'`/`'error'` turn's optimistic user
- * bubble in state forever with no assistant half ever attached — on a
- * non-temporary conversation this meant `filterUnconfirmedTurns` could
- * never drop it (its `assistant` was permanently `undefined`), so the next
- * completed turn's history refetch would render that same user message a
- * second time, now also present in the server's persisted history.
+ * directly. Two real bugs were found this way in two successive review
+ * rounds (see Task 13's report) — both are why this function's rules look
+ * asymmetric rather than a single uniform case:
  *
- * - `'completed'`: always attaches the assistant reply (there's always
- *   content once `message.completed` fires).
- * - `'cancelled'`/`'error'` with `content.length > 0`: attaches whatever
- *   partial text had streamed in before the stop/error — mirrors real
- *   chat UX (a stopped reply still shows what was generated so far) and
- *   mirrors `streamService.ts`'s own persistence (a `CANCELLED` outcome
- *   with partial content IS persisted server-side for a non-temporary
- *   conversation, under the same id used here).
- * - `'cancelled'`/`'error'` with zero content (stopped/failed before any
- *   delta ever arrived — including a pre-flight rejection like a 402/409/
- *   429, which `useStreamingMessage` also surfaces as `'error'`): drops the
- *   whole turn. Nothing was generated and (for a non-temporary
- *   conversation) nothing was persisted either in this case, so an
- *   orphaned "Du: ..." bubble with no reply would be pure UI noise with no
- *   way to ever reconcile against persisted history.
+ * 1. The original version only ever handled `'completed'`, leaving a
+ *    `'cancelled'`/`'error'` turn's optimistic user bubble in state forever
+ *    with no assistant half ever attached, so `filterUnconfirmedTurns`
+ *    could never drop it — the next completed turn's history refetch would
+ *    then render that same user message a second time.
+ * 2. Fixing #1 by attaching partial content on ANY `'error'` (mirroring
+ *    `'cancelled'`) reintroduced the same duplicate for a *non-temporary*
+ *    conversation specifically: `streamService.ts` persists the USER
+ *    `Message` row at claim time, BEFORE streaming (or any error) can
+ *    happen, but a `FAILED` outcome deliberately persists NO assistant row
+ *    at all ("neither COMPLETED nor CANCELLED honestly describes a
+ *    provider failure" — see that module's own decision 3). An
+ *    `'error'`-outcome turn's locally-attached assistant id can therefore
+ *    never be confirmed by any future refetch, pinning the whole turn
+ *    (including the user half, which — unlike the assistant id — a
+ *    refetch WILL eventually also show from the server, duplicated)
+ *    forever in `pendingTurns`.
+ *
+ * Current rules:
+ * - `'completed'`: always attaches the assistant reply.
+ * - `'cancelled'`: always attaches whatever partial text had streamed in
+ *   (including empty) — `streamService.ts` persists a `CANCELLED` assistant
+ *   row, under this same id, regardless of content length, for a
+ *   non-temporary conversation, so this id-based confirmation always
+ *   eventually resolves correctly via `filterUnconfirmedTurns`.
+ * - `'error'` on a non-temporary conversation: ALWAYS drops the whole turn,
+ *   regardless of content — there is no id a refetch could ever confirm,
+ *   so this is the only way to avoid pinning it forever; the already-
+ *   triggered history invalidation shows whatever the server actually
+ *   persisted (the user message, if a generation was ever claimed; nothing
+ *   at all for a pre-flight rejection) once it lands. This does mean a
+ *   provider error loses the already-streamed-in partial text from the
+ *   optimistic view — an accepted trade-off for correctness; the member
+ *   still sees the error toast.
+ * - `'error'` on a TEMPORARY conversation: attaches partial content if any
+ *   (dropping only when it's empty) — a temporary conversation never
+ *   persists anything server-side at all, so there is no refetch to ever
+ *   collide with; this is purely local state for as long as the
+ *   conversation itself lives, same as a `'cancelled'` turn.
  */
 export function resolvePendingTurn(params: {
   turns: PendingTurn[];
@@ -54,10 +73,15 @@ export function resolvePendingTurn(params: {
   messageId: string | undefined;
   content: string;
   citations: StreamingCitation[];
+  isTemporary: boolean;
 }): PendingTurn[] {
-  const { turns, turnKey, outcome, messageId, content, citations } = params;
+  const { turns, turnKey, outcome, messageId, content, citations, isTemporary } = params;
   if (turnKey === undefined) {
     return turns;
+  }
+
+  if (outcome === 'error' && !isTemporary) {
+    return turns.filter((turn) => turn.key !== turnKey);
   }
 
   if (outcome !== 'completed' && content.length === 0) {

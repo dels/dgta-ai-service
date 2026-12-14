@@ -54,7 +54,8 @@ export default defineConfig({
         "default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';" +
         "frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'self';" +
         "script-src-attr 'none';style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' " +
-        "'sha256-StEaX+se6YS7pqjzrzMIA0KaX9zF/8zAhvQXZAe5epY=' 'sha256-vGQdhYJbTuF+M8iCn1IZCHpdkiICocWHDq4qnQF4Rjw=';" +
+        "'sha256-StEaX+se6YS7pqjzrzMIA0KaX9zF/8zAhvQXZAe5epY=' 'sha256-vGQdhYJbTuF+M8iCn1IZCHpdkiICocWHDq4qnQF4Rjw=' " +
+        "'sha256-nzTgYzXYDNe6BAHiiI7NNlfK8n/auuOAhh2t92YvuXo=';" +
         "upgrade-insecure-requests;connect-src 'self'",
     },
   },

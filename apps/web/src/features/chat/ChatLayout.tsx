@@ -121,6 +121,7 @@ function ActiveConversation({ conversationId, isTemporary, pendingFirstMessage }
           messageId: stream.messageId,
           content: stream.content,
           citations: stream.citations,
+          isTemporary,
         }),
       );
       if (!isTemporary) {

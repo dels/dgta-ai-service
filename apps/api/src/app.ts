@@ -126,6 +126,31 @@ export function createApp(deps: {
   // own blocked-style console message states the new required hash
   // directly; no manual hashing needed.
   //
+  // A re-check (same method, actually opening the DropdownMenu/Dialog this
+  // time — "Chat-Optionen" -> "Umbenennen" — rather than just the always-
+  // mounted components) found a THIRD, different style-injecting
+  // mechanism: `react-remove-scroll-bar` (a transitive dependency every
+  // Radix popup primitive — Dialog, DropdownMenu, Select, etc. — uses to
+  // lock body scroll while open). Unlike the two above, **this one's
+  // content is not static**: it embeds the browser's own measured native
+  // scrollbar gap width (`padding-right`/`margin-right`, see
+  // `react-remove-scroll-bar`'s `component.js`), which depends on the
+  // OS/browser's scrollbar rendering — confirmed reproducible only in the
+  // environment this was verified in (macOS + Chrome, overlay scrollbars,
+  // measured gap = 0px). A classic reserved-width scrollbar (common on
+  // Windows/Linux) would measure a different gap and so produce a
+  // different hash, which this allowlist would NOT match — the practical
+  // effect for a member on such a system is cosmetic, not a security hole:
+  // the scroll-lock style gets CSP-blocked, so the page behind an open
+  // Dialog/DropdownMenu stays scrollable instead of being locked. **Tracked
+  // for Plan 3, not solved here**: evaluate a nonce-based CSP then (needs a
+  // real per-request HTML-templating step for the SPA, which doesn't exist
+  // yet — Plan 1 only has `vite preview`'s static file serving; `sonner`
+  // itself would also need patching/wrapping, since its own `<style>`
+  // write never consults `get-nonce` at all, unlike `react-remove-scroll-
+  // bar`'s), or capture/allowlist the Windows/Linux gap-width hash too once
+  // the real deployment/browser support matrix is decided.
+  //
   // `script-src` stays `'self'` with no relaxation at all: the one other
   // CSP console entry seen (a blocked `eval`) was traced to the minified
   // bundle via `grep` to a library's own try/catch-guarded eval-
@@ -146,6 +171,11 @@ export function createApp(deps: {
             "'sha256-StEaX+se6YS7pqjzrzMIA0KaX9zF/8zAhvQXZAe5epY='",
             // radix-ui@1.8.4's ScrollArea: a fixed stylesheet hiding the native scrollbar.
             "'sha256-vGQdhYJbTuF+M8iCn1IZCHpdkiICocWHDq4qnQF4Rjw='",
+            // react-remove-scroll-bar@2.3.9 (via Radix Dialog/DropdownMenu/etc.'s
+            // scroll lock): body-scroll-lock compensation style. Content embeds the
+            // measured native scrollbar gap width — only verified stable on macOS
+            // Chrome (gap=0px); see the comment above for the Windows/Linux caveat.
+            "'sha256-nzTgYzXYDNe6BAHiiI7NNlfK8n/auuOAhh2t92YvuXo='",
           ],
         },
       },

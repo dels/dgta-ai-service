@@ -396,14 +396,15 @@ describe('reserveBudget', () => {
    * lock's `SELECT ... FOR UPDATE` statement commented out in `reserveBudget`, this test failed
    * 10/10 runs; with it restored, this test passed 10/10 runs.
    *
-   * Scope, stated precisely (not oversold): this catches the GLOBAL lock being REMOVED, made a
-   * no-op (e.g. a typo'd `scope` value matching no row), or weakened to a non-blocking mode (e.g.
-   * `FOR SHARE` instead of `FOR UPDATE`) — anything that lets a second `reserveBudget` call read
-   * through to its own insert before the first commits. It does NOT catch the lock being moved to
-   * the wrong ROW (e.g. the member's own `UsageBudget` row instead of the GLOBAL one): that would
-   * still serialize this exact scenario (same member, both calls) correctly, while silently
-   * breaking the cross-member GLOBAL-budget-sum guarantee instead — a different invariant, not
-   * covered by a deterministic test here.
+   * Scope, stated precisely (not oversold): this catches the GLOBAL lock being REMOVED, or
+   * weakened to a non-blocking mode — also verified empirically (10/10 failures, same assertion):
+   * swapping `FOR UPDATE` for `FOR SHARE` (two `FOR SHARE` locks on the same row are mutually
+   * compatible in Postgres, so this no longer serializes anything) — anything that lets a second
+   * `reserveBudget` call read through to its own insert before the first commits. It does NOT catch
+   * the lock being moved to the wrong ROW (e.g. the member's own `UsageBudget` row instead of the
+   * GLOBAL one): that would still serialize this exact scenario (same member, both calls)
+   * correctly, while silently breaking the cross-member GLOBAL-budget-sum guarantee instead — a
+   * different invariant, not covered by a deterministic test here.
    */
   it('two concurrent reservations for the SAME member in two DIFFERENT conversations: GLOBAL-lock removal is caught deterministically, not probabilistically', async () => {
     const prisma = getTestPrisma();
@@ -464,10 +465,11 @@ describe('reserveBudget', () => {
       // most needs to see.
       //
       // Run as plain, non-transactional queries on the shared `prisma` client, not from inside any
-      // transaction of this test's own: pg_stat_activity's statistics are snapshotted once per
-      // transaction in Postgres (documented behavior, unlike pg_locks' live lock-manager state), so
-      // polling it from inside a held transaction could keep seeing a stale snapshot and never
-      // observe the second waiter.
+      // transaction of this test's own: pg_stat_activity's view may be snapshotted per-transaction
+      // in Postgres (not independently verified against the docs for this exact join — stated as a
+      // caveat, not a confirmed fact), so polling from inside a held transaction could risk seeing a
+      // stale snapshot and never observing the second waiter. Autocommit queries sidestep the
+      // question entirely, at negligible cost.
       const pollDeadline = Date.now() + 3_000;
       while (Date.now() < pollDeadline) {
         const rows = await prisma.$queryRaw<{ count: bigint }[]>`

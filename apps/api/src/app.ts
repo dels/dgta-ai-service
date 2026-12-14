@@ -9,6 +9,7 @@ import { problemDetailsMiddleware } from './lib/errors.js';
 import { createHttpLogger, createLogger } from './lib/logger.js';
 import { csrfProtection } from './middleware/csrfProtection.js';
 import { sessionMiddleware } from './middleware/session.js';
+import { createAssistantsRouter } from './modules/assistants/routes.js';
 import type { Mailer } from './modules/auth/mailer.js';
 import { SmtpMailer } from './modules/auth/mailer.js';
 import { MagicLinkStrategy } from './modules/auth/magicLinkStrategy.js';
@@ -145,6 +146,7 @@ export function createApp(deps: {
       ...(deps.oidcStrategy !== undefined ? { oidcStrategy: deps.oidcStrategy } : {}),
     }),
   );
+  app.use('/api/assistants', createAssistantsRouter({ prisma }));
 
   // Error-handling middleware must be registered last.
   app.use(problemDetailsMiddleware());

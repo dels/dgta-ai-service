@@ -3,6 +3,13 @@ import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../app.js';
 import { ManualClock } from '../../lib/clock.js';
+import {
+  cookieHeaderFrom,
+  extractToken,
+  fakeMailer,
+  loginAsTestUser as loginMemberViaMagicLink,
+  setCookieHeaders,
+} from '../../test/authTestHelpers.js';
 import { loginAsTestUser, startMockOidcProvider } from '../../test/mockOidcProvider.js';
 import { testEnv } from '../../test/testEnv.js';
 import { getTestPrisma, resetTestDb } from '../../test/testPrisma.js';
@@ -12,60 +19,19 @@ import { OidcStrategy } from './oidcStrategy.js';
 import { MAGIC_LINK_RATE_LIMIT_MAX } from './rateLimit.js';
 
 /**
- * A fake `Mailer` injected into every test here (see app.ts's `mailer?`
- * deps field, added in this task) — not the brief's literal
- * `createApp({ env, clock, prisma })` with no mailer. Without this, every
- * test that requests a magic link for a real, ACTIVE user would fall
- * through to the default real `SmtpMailer`, making this suite depend on a
- * live SMTP relay (Mailpit) being reachable — fine in this dev container,
- * but not a property any automated test suite should assume. The dedicated
- * `mailer.test.ts` integration test is where the real `SmtpMailer` is
- * actually exercised against Mailpit.
+ * `fakeMailer`, `setCookieHeaders`, `cookieHeaderFrom`, and `extractToken`
+ * used to be defined inline in this file; they now live in
+ * `apps/api/src/test/authTestHelpers.ts` (Task 8), which also added
+ * `loginAsTestUser` (imported above as `loginMemberViaMagicLink` to avoid a
+ * name collision with `mockOidcProvider.ts`'s unrelated `loginAsTestUser`)
+ * wrapping the full request-link -> verify -> cookie flow. The full-cycle
+ * test below still drives that flow manually: it specifically asserts on
+ * every intermediate step (status codes, cookie flags, the re-verify-fails
+ * behavior, CSRF enforcement), so collapsing it into the helper would lose
+ * the very assertions it exists to make. The two simpler expiry/disabled
+ * tests further down only need the end state (a valid cookie header) and
+ * have been switched to the helper.
  */
-function fakeMailer(): { send: ReturnType<typeof vi.fn> } & Mailer {
-  return { send: vi.fn().mockResolvedValue(undefined) };
-}
-
-/**
- * `superagent`'s (supertest's underlying client) `Response.headers` is
- * typed `any` — narrowing it here once, with an explicit `unknown` cast
- * before the `Array.isArray` check, keeps every call site below out of
- * `@typescript-eslint/no-unsafe-*` territory instead of touching that
- * untyped value directly in each test.
- */
-function setCookieHeaders(res: request.Response): string[] {
-  const raw = res.headers['set-cookie'] as unknown;
-  if (Array.isArray(raw)) {
-    return raw as string[];
-  }
-  return typeof raw === 'string' ? [raw] : [];
-}
-
-/**
- * Builds a `Cookie:` request header value from a set of `Set-Cookie`
- * response header values (keeping only each cookie's `name=value` pair).
- * Used instead of `supertest.agent(...)`'s automatic cookie jar for every
- * multi-request test below: that jar evaluates a cookie's `Expires`
- * attribute against the REAL wall clock, so a `ManualClock` fixed at any
- * date other than "right now" would silently have its cookie dropped by the
- * jar before the next request — caught empirically while first writing this
- * test with `request.agent`. Carrying cookies by hand keeps every test here
- * on a fully deterministic injected `Clock`, per this project's "never rely
- * on a real clock in tests" rule.
- */
-function cookieHeaderFrom(cookies: string[]): string {
-  return cookies.map((c) => c.split(';')[0]).join('; ');
-}
-
-/** Extracts the magic-link token from the plain-text mail body (see magicLinkStrategy.test.ts's extractToken for why `text`, not `html`). */
-function extractToken(text: string): string {
-  const match = text.match(/http:\/\/[^\s"'<>]+/);
-  if (!match) {
-    throw new Error(`No verify URL found in mail body: ${text}`);
-  }
-  return new URL(match[0]).searchParams.get('token')!;
-}
-
 function appWith(opts: { mailer?: Mailer; clock?: ManualClock } = {}) {
   return createApp({
     env: testEnv(),
@@ -321,11 +287,7 @@ describe('full magic-link cycle: request-link -> verify -> /me -> logout -> /me 
     const app = appWith({ mailer, clock });
 
     await getTestPrisma().user.create({ data: { email: 'expiring@test.local', role: 'MEMBER', status: 'ACTIVE' } });
-    await request(app).post('/api/auth/magic-link').send({ email: 'expiring@test.local' });
-    const [msg] = mailer.send.mock.calls[0] as [{ text: string }];
-    const token = extractToken(msg.text);
-    const verifyRes = await request(app).post('/api/auth/verify').send({ token });
-    const cookieHeader = cookieHeaderFrom(setCookieHeaders(verifyRes));
+    const { cookieHeader } = await loginMemberViaMagicLink(app, mailer, 'expiring@test.local');
 
     const meBeforeExpiry = await request(app).get('/api/auth/me').set('Cookie', cookieHeader);
     expect(meBeforeExpiry.status).toBe(200);
@@ -342,11 +304,7 @@ describe('full magic-link cycle: request-link -> verify -> /me -> logout -> /me 
     const app = appWith({ mailer, clock });
 
     await getTestPrisma().user.create({ data: { email: 'soon-disabled@test.local', role: 'MEMBER', status: 'ACTIVE' } });
-    await request(app).post('/api/auth/magic-link').send({ email: 'soon-disabled@test.local' });
-    const [msg] = mailer.send.mock.calls[0] as [{ text: string }];
-    const token = extractToken(msg.text);
-    const verifyRes = await request(app).post('/api/auth/verify').send({ token });
-    const cookieHeader = cookieHeaderFrom(setCookieHeaders(verifyRes));
+    const { cookieHeader } = await loginMemberViaMagicLink(app, mailer, 'soon-disabled@test.local');
 
     await getTestPrisma().user.update({ where: { email: 'soon-disabled@test.local' }, data: { status: 'DISABLED' } });
 

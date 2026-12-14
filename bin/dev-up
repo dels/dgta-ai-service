@@ -4,8 +4,17 @@
 #
 # Runs `docker compose up -d postgres mailpit`, then polls the postgres
 # service's healthcheck (via `docker compose ps --format`, no fixed sleep)
-# until it reports healthy or a timeout is reached, then prints the manual
-# steps you still need to run.
+# until it reports healthy or a timeout is reached.
+#
+# Task 3: once postgres is healthy, also creates the dedicated test
+# database (DATABASE_URL_TEST - see .env.example and
+# apps/api/src/test/testPrisma.ts) if it doesn't already exist yet, and
+# applies this repo's Prisma migrations to it, via `createdb` and
+# `prisma migrate deploy` (skipped, with a clear message, if
+# apps/api/node_modules isn't populated yet - run `pnpm install` first).
+# DATABASE_URL (the main dev database) is deliberately NOT auto-migrated
+# here - that stays a manual "Next steps" command below, unchanged from
+# before Task 3.
 
 set -eu
 
@@ -37,8 +46,13 @@ WHAT IT DOES
        (via `docker compose ps --format`, no fixed sleep) until it reports
        "healthy", until it reports "unhealthy" (fails immediately), or
        until the timeout is reached.
-    3. Prints the commands you still need to run by hand - they don't
-       exist yet until Task 3 adds Prisma:
+    3. Creates the dedicated test database (DATABASE_URL_TEST) if it
+       doesn't already exist, and applies this repo's Prisma migrations to
+       it - skipped, with a clear message, if apps/api/node_modules isn't
+       populated yet.
+    4. Prints the commands you still need to run by hand for the MAIN dev
+       database (DATABASE_URL) - these are never run automatically, so you
+       stay in control of when your dev database's schema/seed data change:
          pnpm install
          pnpm --filter @dgta/api exec prisma migrate deploy
          pnpm --filter @dgta/api exec tsx prisma/seed.ts
@@ -125,10 +139,40 @@ if [ "$status" != "healthy" ]; then
     exit 1
 fi
 
+test_db_name="dgta_ai_service_test"
+
+echo
+echo "Ensuring the test database ($test_db_name) exists..."
+db_exists=$(docker compose exec -T postgres psql -U dgta -d postgres -tAc \
+    "SELECT 1 FROM pg_database WHERE datname = '$test_db_name'" 2>/dev/null || echo "")
+if [ "$db_exists" = "1" ]; then
+    echo "Database already exists: $test_db_name"
+else
+    docker compose exec -T postgres createdb -U dgta "$test_db_name"
+    echo "Created database: $test_db_name"
+fi
+
+if [ -d "$repo_root/apps/api/node_modules/@prisma/client" ]; then
+    database_url_test=""
+    if [ -f "$repo_root/.env" ]; then
+        database_url_test=$(awk '/^DATABASE_URL_TEST=/{sub(/^DATABASE_URL_TEST=/, ""); print; exit}' "$repo_root/.env")
+    fi
+    if [ -z "$database_url_test" ]; then
+        database_url_test="postgresql://dgta:dgta@localhost:${DB_PORT:-55432}/$test_db_name"
+    fi
+
+    echo "Applying Prisma migrations to the test database..."
+    DATABASE_URL="$database_url_test" pnpm --filter @dgta/api exec prisma migrate deploy
+else
+    echo "Skipping test-database migration: apps/api/node_modules/@prisma/client not found."
+    echo "Run 'pnpm install', then re-run bin/dev-up (or run the migrate command"
+    echo "yourself, pointed at DATABASE_URL_TEST from your .env)."
+fi
+
 echo
 echo "Mailpit UI available at: http://localhost:8025 (override with MAILPIT_UI_PORT in .env)"
 echo
-echo "Next steps (not run automatically - these don't exist until Task 3):"
+echo "Next steps for the MAIN dev database (not run automatically):"
 echo "  pnpm install"
 echo "  pnpm --filter @dgta/api exec prisma migrate deploy"
 echo "  pnpm --filter @dgta/api exec tsx prisma/seed.ts"

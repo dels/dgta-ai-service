@@ -1,0 +1,412 @@
+// Prisma ORM 7 note: the datasource `url` field was removed from schema
+// files in Prisma 7 (connection URLs now live in prisma.config.ts, and a
+// driver adapter such as @prisma/adapter-pg is required for the generated
+// client to connect at all — see apps/api/prisma.config.ts and every
+// PrismaClient construction site in this app). Everything else in this
+// file is the literal schema from the Task 3 brief.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserRole {
+  MEMBER
+  ADMIN
+}
+
+enum UserStatus {
+  PENDING
+  ACTIVE
+  DISABLED
+}
+
+enum ConversationStatus {
+  ACTIVE
+  DELETED
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+enum MessageStatus {
+  COMPLETED
+  CANCELLED
+}
+
+enum GenerationStatus {
+  RESERVED
+  RUNNING
+  COMPLETED
+  CANCELLED
+  FAILED
+}
+
+enum AssistantVersionStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum KnowledgeDocumentStatus {
+  PENDING
+  INDEXING
+  READY
+  FAILED
+  DELETED
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum JobType {
+  INDEX_KNOWLEDGE_DOCUMENT
+  DELETE_PROVIDER_FILE
+  DELETE_VECTOR_STORE
+  PURGE_EXPIRED_CONVERSATIONS
+}
+
+enum BudgetScope {
+  GLOBAL
+  MEMBER
+}
+
+enum ReservationStatus {
+  OPEN
+  RELEASED
+}
+
+model User {
+  id            String    @id @default(uuid())
+  email         String    @unique
+  role          UserRole  @default(MEMBER)
+  status        UserStatus @default(PENDING)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  lastLoginAt   DateTime?
+
+  membership    Membership?
+  sessions      Session[]
+  magicLinkTokens MagicLinkToken[]
+  conversations Conversation[]
+  generations   Generation[]
+  usageRecords  UsageRecord[]
+  usageReservations UsageReservation[]
+  usageBudget   UsageBudget?
+  auditLogEntries AuditLog[] @relation("AuditActor")
+
+  @@index([role, status])
+}
+
+model Membership {
+  id           String   @id @default(uuid())
+  userId       String   @unique
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  memberNumber String?  @unique
+  provider     String?
+  externalId   String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([provider, externalId])
+}
+
+model Session {
+  id           String    @id @default(uuid())
+  userId       String
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash    String    @unique
+  csrfSecret   String
+  userAgent    String?
+  ipHash       String?
+  createdAt    DateTime  @default(now())
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  lastSeenAt   DateTime  @default(now())
+
+  @@index([userId])
+}
+
+model MagicLinkToken {
+  id              String    @id @default(uuid())
+  userId          String
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash       String    @unique
+  createdAt       DateTime  @default(now())
+  expiresAt       DateTime
+  consumedAt      DateTime?
+  requestedIpHash String?
+
+  @@index([userId])
+}
+
+model Assistant {
+  id                        String   @id @default(uuid())
+  slug                      String   @unique
+  name                      String
+  description               String
+  createdAt                 DateTime @default(now())
+  updatedAt                 DateTime @updatedAt
+
+  versions                  AssistantVersion[] @relation("AssistantVersions")
+  currentPublishedVersionId String?  @unique
+  currentPublishedVersion   AssistantVersion? @relation("PublishedVersion", fields: [currentPublishedVersionId], references: [id])
+  conversations             Conversation[]
+}
+
+model AssistantVersion {
+  id                   String                 @id @default(uuid())
+  assistantId          String
+  assistant            Assistant              @relation("AssistantVersions", fields: [assistantId], references: [id], onDelete: Cascade)
+  versionNumber        Int
+  status               AssistantVersionStatus @default(DRAFT)
+  systemPrompt         String
+  welcomeMessage       String
+  conversationStarters Json
+  provider             String
+  model                String
+  modelParameters      Json
+  maxOutputTokens      Int
+  knowledgeBaseId      String?
+  knowledgeBase        KnowledgeBase?         @relation(fields: [knowledgeBaseId], references: [id])
+  publishedAt          DateTime?
+  publishedByUserId    String?
+  createdAt            DateTime               @default(now())
+  updatedAt            DateTime               @updatedAt
+
+  publishedFor         Assistant?             @relation("PublishedVersion")
+  conversations        Conversation[]
+  // Brief-schema fix (Task 3): Generation.assistantVersion needs an opposite
+  // relation field here, or Prisma's schema validation rejects the schema
+  // outright (P1012) before any migration can even be generated.
+  generations          Generation[]
+
+  @@unique([assistantId, versionNumber])
+}
+
+model Conversation {
+  id                  String             @id @default(uuid())
+  userId              String
+  user                User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assistantId         String
+  assistant           Assistant          @relation(fields: [assistantId], references: [id])
+  assistantVersionId  String
+  assistantVersion    AssistantVersion   @relation(fields: [assistantVersionId], references: [id])
+  title               String?
+  isTemporary         Boolean            @default(false)
+  status              ConversationStatus @default(ACTIVE)
+  deletedAt           DateTime?
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  messages            Message[]
+  generations         Generation[]
+
+  @@index([userId, status, createdAt])
+}
+
+model Message {
+  id             String        @id @default(uuid())
+  conversationId String
+  conversation   Conversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role           MessageRole
+  content        String
+  status         MessageStatus @default(COMPLETED)
+  citations      Json?
+  createdAt      DateTime      @default(now())
+
+  @@index([conversationId, createdAt])
+}
+
+model Generation {
+  id                   String           @id @default(uuid())
+  userId               String
+  user                 User             @relation(fields: [userId], references: [id])
+  conversationId       String?
+  conversation         Conversation?    @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  assistantVersionId   String
+  assistantVersion     AssistantVersion @relation(fields: [assistantVersionId], references: [id])
+  idempotencyKey       String
+  provider             String
+  model                String
+  status               GenerationStatus @default(RESERVED)
+  inputTokens          Int?
+  cachedInputTokens    Int?
+  outputTokens         Int?
+  estimatedCostMicros  BigInt?
+  reservedAmountMicros BigInt
+  currency             String           @default("EUR")
+  providerRequestId    String?
+  startedAt            DateTime?
+  completedAt          DateTime?
+  createdAt            DateTime         @default(now())
+
+  usageRecord          UsageRecord?
+  usageReservation     UsageReservation?
+
+  // conversationId is nullable only so a Plan-3 retention purge can delete a Conversation's content
+  // while keeping this row (and its linked UsageRecord) as a permanent financial/audit record — see
+  // the onDelete: SetNull above. It is always set at creation time; idempotency replay only matters
+  // while the conversation still exists, so Postgres treating NULL conversationId values as distinct
+  // in this unique constraint is harmless (a purged conversation's generations can never collide here
+  // again, because nothing can create a new Generation against a conversationId that no longer exists).
+  @@unique([conversationId, idempotencyKey])
+}
+
+model KnowledgeBase {
+  id            String   @id @default(uuid())
+  name          String
+  provider      String   @default("openai-file-search")
+  vectorStoreId String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  documents          KnowledgeDocument[]
+  assistantVersions  AssistantVersion[]
+}
+
+model KnowledgeDocument {
+  id               String                     @id @default(uuid())
+  knowledgeBaseId  String
+  knowledgeBase    KnowledgeBase              @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+  filename         String
+  mimeType         String
+  sizeBytes        Int
+  uploadedByUserId String
+  deletedAt        DateTime?
+  createdAt        DateTime                   @default(now())
+  updatedAt        DateTime                   @updatedAt
+
+  versions         KnowledgeDocumentVersion[] @relation("DocumentVersions")
+  currentVersionId String?                    @unique
+  currentVersion   KnowledgeDocumentVersion?  @relation("CurrentVersion", fields: [currentVersionId], references: [id])
+}
+
+model KnowledgeDocumentVersion {
+  id              String                  @id @default(uuid())
+  documentId      String
+  document        KnowledgeDocument       @relation("DocumentVersions", fields: [documentId], references: [id], onDelete: Cascade)
+  versionNumber   Int
+  status          KnowledgeDocumentStatus @default(PENDING)
+  providerFileId  String?
+  errorMessage    String?
+  checksumSha256  String
+  createdAt       DateTime                @default(now())
+  indexedAt       DateTime?
+
+  forDocument     KnowledgeDocument?      @relation("CurrentVersion")
+
+  @@unique([documentId, versionNumber])
+}
+
+model UsageRecord {
+  id            String     @id @default(uuid())
+  userId        String
+  user          User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  generationId  String     @unique
+  generation    Generation @relation(fields: [generationId], references: [id])
+  periodMonth   String
+  inputTokens   Int
+  outputTokens  Int
+  costMicros    BigInt
+  createdAt     DateTime   @default(now())
+
+  @@index([userId, periodMonth])
+}
+
+model UsageBudget {
+  id                 String      @id @default(uuid())
+  scope              BudgetScope
+  userId             String?     @unique
+  user               User?       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  monthlyLimitMicros BigInt
+  currency           String      @default("EUR")
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  @@unique([scope, userId])
+}
+
+model UsageReservation {
+  id                   String             @id @default(uuid())
+  generationId         String             @unique
+  generation           Generation         @relation(fields: [generationId], references: [id], onDelete: Cascade)
+  userId               String
+  user                 User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  periodMonth          String
+  reservedAmountMicros BigInt
+  status               ReservationStatus  @default(OPEN)
+  createdAt            DateTime           @default(now())
+  releasedAt           DateTime?
+
+  @@index([userId, periodMonth, status])
+}
+
+model ModelPrice {
+  id                                  String    @id @default(uuid())
+  provider                            String
+  model                               String
+  inputPricePerMillionMicros          BigInt
+  cachedInputPricePerMillionMicros    BigInt?
+  outputPricePerMillionMicros         BigInt
+  currency                            String    @default("EUR")
+  validFrom                           DateTime
+  validTo                             DateTime?
+  createdAt                           DateTime  @default(now())
+
+  @@index([provider, model, validFrom])
+}
+
+model AuditLog {
+  id            String   @id @default(uuid())
+  actorUserId   String?
+  actor         User?    @relation("AuditActor", fields: [actorUserId], references: [id])
+  action        String
+  targetType    String
+  targetId      String?
+  metadata      Json?
+  createdAt     DateTime @default(now())
+
+  @@index([actorUserId, createdAt])
+  @@index([targetType, targetId])
+}
+
+model AppSettings {
+  id               String   @id @default("singleton")
+  branding         Json
+  usageLimits      Json
+  retentionDays    Int      @default(90)
+  privacyNotices   Json
+  maintenanceMode  Boolean  @default(false)
+  enabledFeatures  Json
+  updatedAt        DateTime @updatedAt
+  updatedByUserId  String?
+}
+
+model BackgroundJob {
+  id           String    @id @default(uuid())
+  type         JobType
+  payload      Json
+  status       JobStatus @default(PENDING)
+  attempts     Int       @default(0)
+  maxAttempts  Int       @default(5)
+  lastError    String?
+  runAfter     DateTime  @default(now())
+  lockedAt     DateTime?
+  lockedBy     String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  completedAt  DateTime?
+
+  @@index([status, runAfter])
+}

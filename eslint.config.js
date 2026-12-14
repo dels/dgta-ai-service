@@ -36,6 +36,21 @@ module.exports = [
     },
   },
   {
+    files: ['apps/api/prisma/**/*.ts', 'apps/api/vitest.config.ts', 'apps/api/prisma.config.ts'],
+    plugins: { '@typescript-eslint': plugin },
+    languageOptions: {
+      parser,
+      parserOptions: {
+        project: './apps/api/tsconfig.typecheck.json',
+        tsconfigRootDir: __dirname,
+      },
+    },
+    rules: {
+      ...plugin.configs['recommended'].rules,
+      ...plugin.configs['recommended-type-checked'].rules,
+    },
+  },
+  {
     files: ['apps/web/src/**/*.ts', 'apps/web/src/**/*.tsx'],
     plugins: { '@typescript-eslint': plugin },
     languageOptions: {

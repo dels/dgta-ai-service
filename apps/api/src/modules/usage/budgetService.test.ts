@@ -402,9 +402,14 @@ describe('reserveBudget', () => {
    * compatible in Postgres, so this no longer serializes anything) — anything that lets a second
    * `reserveBudget` call read through to its own insert before the first commits. It does NOT catch
    * the lock being moved to the wrong ROW (e.g. the member's own `UsageBudget` row instead of the
-   * GLOBAL one): that would still serialize this exact scenario (same member, both calls)
+   * GLOBAL one): that would still serialize THIS test's exact scenario (same member, both calls)
    * correctly, while silently breaking the cross-member GLOBAL-budget-sum guarantee instead — a
-   * different invariant, not covered by a deterministic test here.
+   * different invariant. **That gap is now closed by the separate cross-member test below** ("two
+   * concurrent reservations for DIFFERENT members..."), which uses two different members
+   * specifically so a lock moved to the member's own row would fail to serialize them — see that
+   * test's doc comment for its own mutation evidence (both the lock-removed AND the
+   * lock-moved-to-the-wrong-row mutations). This test and that one are a deliberate pair: together
+   * they cover both ways this locking design could be silently weakened.
    */
   it('two concurrent reservations for the SAME member in two DIFFERENT conversations: GLOBAL-lock removal is caught deterministically, not probabilistically', async () => {
     const prisma = getTestPrisma();
@@ -470,6 +475,12 @@ describe('reserveBudget', () => {
       // caveat, not a confirmed fact), so polling from inside a held transaction could risk seeing a
       // stale snapshot and never observing the second waiter. Autocommit queries sidestep the
       // question entirely, at negligible cost.
+      //
+      // Real wall-clock (Date.now()/real setTimeout) use here, instead of this project's usual
+      // injected-Clock rule, is a deliberate, safe exception, not an oversight: a ManualClock cannot
+      // drive real Postgres lock-wait scheduling, this loop exits on an observed condition (2
+      // waiting pids) rather than running for a fixed duration, and the 3s deadline below is only a
+      // fail-loud upper bound — it is never load-bearing for this test's pass/fail outcome.
       const pollDeadline = Date.now() + 3_000;
       while (Date.now() < pollDeadline) {
         const rows = await prisma.$queryRaw<{ count: bigint }[]>`
@@ -506,6 +517,166 @@ describe('reserveBudget', () => {
     expect(succeeded).toHaveLength(1);
     expect(rejected).toHaveLength(1);
     expect(rejected[0]).toEqual({ rejected: true, reason: 'member_concurrency_limit' });
+  });
+
+  /**
+   * Cross-member GLOBAL-budget-sum regression test — added per an independent re-review of this
+   * task (see task-11-report.md's "Fix pass: deterministic cross-member GLOBAL-budget-sum
+   * regression test" section for the full writeup). Every test above this one, including the
+   * deterministic one directly above, exercises the SAME-member race (the per-member-concurrency
+   * check). None of them exercise the actual reason `reserveBudget` locks the single GLOBAL
+   * `UsageBudget` row instead of a per-member row: making the cross-member GLOBAL-budget-SUM check
+   * race-free. A per-member lock would still correctly serialize two reservations from the SAME
+   * member (as every test above proves) while doing nothing to stop two DIFFERENT members'
+   * concurrent reservations from together exceeding the GLOBAL budget even though neither alone
+   * would — which is exactly the scenario this test constructs.
+   *
+   * Setup deliberately isolates the GLOBAL-budget-sum check from the other two checks that could
+   * otherwise also reject one of these calls: both members (`userA`, `userB`) get ample MEMBER-level
+   * budget headroom (1_000_000n each) and a high `maxConcurrentGenerationsPerMember` (10), so neither
+   * the member-budget check nor the member-concurrency check (already covered by the tests above) can
+   * reject either call on its own — only the GLOBAL budget can. The GLOBAL limit (150) is sized so two
+   * concurrent reservations of 100 each together exceed it (200 > 150) but neither alone does
+   * (100 <= 150).
+   *
+   * Uses the exact same deterministic synchronization mechanism as the SAME-member test above
+   * (`LOCK TABLE "Generation" IN SHARE MODE` + polling `pg_locks`/`pg_stat_activity` for 2 waiting
+   * backend pids, released once both are observed waiting) — see that test's doc comment for the
+   * full mechanism writeup, not repeated verbatim here. The only structural difference is WHO is
+   * racing (two different members instead of one member racing itself) and WHICH check the race
+   * targets (the GLOBAL budget sum instead of the member concurrency count) — which is exactly the
+   * point: it proves the GLOBAL row lock, not a per-member lock, is load-bearing for the
+   * cross-member invariant.
+   *
+   * Verified empirically while writing this test (10 runs each way, not a single run extrapolated —
+   * see task-11-report.md for the exact commands and output):
+   *   - GLOBAL lock's `SELECT ... FOR UPDATE` statement commented out entirely: 10/10 failures (both
+   *     reservations succeeded, overspending the GLOBAL budget).
+   *   - GLOBAL lock restored: 10/10 passes.
+   *   - GLOBAL lock moved to the MEMBER's own `UsageBudget` row (`SELECT ... FOR UPDATE` on
+   *     `scope = 'MEMBER' AND "userId" = ...` instead of `scope = 'GLOBAL'`) — the specific
+   *     regression this finding is about, not just "lock removed": the SAME-member test directly
+   *     above still PASSED 10/10 (a per-member lock still correctly serializes two reservations from
+   *     the same member), while THIS test FAILED 10/10 (a per-member lock does nothing to serialize
+   *     two DIFFERENT members against each other, so both read a GLOBAL spend of 0 and both
+   *     succeeded, overspending the GLOBAL budget). That contrast — one test green, the other red,
+   *     against the exact same mutation — is the evidence this gap is actually closed, not just that
+   *     "some test fails when the lock is touched."
+   */
+  it('two concurrent reservations for DIFFERENT members: exactly one succeeds when the sum would exceed the GLOBAL budget', async () => {
+    const prisma = getTestPrisma();
+    const clock = new ManualClock(CLOCK_START);
+
+    const { assistant, version } = await createPublishedAssistant(
+      prisma,
+      `cross-member-assistant-${Math.random().toString(36).slice(2)}`,
+    );
+    // GLOBAL limit of 150: two concurrent reservations of 100 each together exceed it (200 > 150),
+    // but neither alone does (100 <= 150) — this isolates the GLOBAL-sum check specifically.
+    await seedGlobalBudget(prisma, 150n);
+
+    const userA = await createMember(prisma, `member-a-${Math.random().toString(36).slice(2)}@example.com`);
+    const userB = await createMember(prisma, `member-b-${Math.random().toString(36).slice(2)}@example.com`);
+    // Ample MEMBER-level headroom for both — the member-budget check must never be what rejects
+    // either call here; only the GLOBAL-sum check should.
+    await seedMemberBudget(prisma, userA, 1_000_000n);
+    await seedMemberBudget(prisma, userB, 1_000_000n);
+    const conversationA = await createConversationFor(prisma, userA, assistant.id, version.id);
+    const conversationB = await createConversationFor(prisma, userB, assistant.id, version.id);
+
+    let releaseGenerationTableLock: () => void = () => {};
+    const generationTableLockHeld = new Promise<void>((resolve) => {
+      releaseGenerationTableLock = resolve;
+    });
+    // Same mechanism as the SAME-member deterministic test above: a dedicated interactive
+    // transaction holding `LOCK TABLE "Generation" IN SHARE MODE`, under this test's own control.
+    const lockTxDone = prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRawUnsafe('LOCK TABLE "Generation" IN SHARE MODE');
+        await generationTableLockHeld;
+      },
+      { timeout: 10_000 },
+    );
+
+    const reservationParamsA = {
+      userId: userA,
+      conversationId: conversationA,
+      idempotencyKey: 'cross-member-a',
+      assistantVersionId: version.id,
+      provider: 'mock',
+      model: 'mock-default',
+      estimatedMaxCostMicros: 100n,
+      // High enough that the member-concurrency check never fires — this test isolates the GLOBAL
+      // budget-sum check, not the concurrency-count check the tests above already cover.
+      maxConcurrentGenerationsPerMember: 10,
+    };
+    const reservationParamsB = {
+      userId: userB,
+      conversationId: conversationB,
+      idempotencyKey: 'cross-member-b',
+      assistantVersionId: version.id,
+      provider: 'mock',
+      model: 'mock-default',
+      estimatedMaxCostMicros: 100n,
+      maxConcurrentGenerationsPerMember: 10,
+    };
+    const reservePromiseA = reserveBudget(prisma, clock, reservationParamsA);
+    const reservePromiseB = reserveBudget(prisma, clock, reservationParamsB);
+
+    let waitingPidCount = 0;
+    try {
+      // Same poll loop as the SAME-member deterministic test above — plain, non-transactional
+      // queries on the shared `prisma` client, scoped to this test database via
+      // pg_stat_activity.datname, bounded by a 3-second deadline so a broken setup fails loudly
+      // instead of hanging. Real wall-clock (Date.now()/real setTimeout) use here is the same
+      // deliberate, safe exception to this project's usual Clock-injection rule documented on the
+      // SAME-member test above: a ManualClock cannot drive real Postgres lock-wait scheduling, this
+      // loop exits on an observed condition (2 waiting pids) rather than a fixed duration, and the
+      // deadline is only a fail-loud upper bound, never load-bearing for this test's pass/fail
+      // outcome.
+      const pollDeadline = Date.now() + 3_000;
+      while (Date.now() < pollDeadline) {
+        const rows = await prisma.$queryRaw<{ count: bigint }[]>`
+          SELECT count(DISTINCT l.pid) AS count
+          FROM pg_locks l
+          WHERE NOT l.granted
+            AND l.pid IN (SELECT pid FROM pg_stat_activity WHERE datname = current_database())
+        `;
+        waitingPidCount = Number(rows[0]?.count ?? 0n);
+        if (waitingPidCount >= 2) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(waitingPidCount).toBeGreaterThanOrEqual(2);
+    } finally {
+      // Always release this test's own lock and let every promise it started settle, even if the
+      // poll above timed out or threw — same cleanup discipline as the SAME-member test above, for
+      // the same reason: otherwise the SHARE lock stays held for up to its 10s transaction timeout,
+      // the NEXT test's resetTestDb() TRUNCATE blocks behind it, and the abandoned reservation
+      // promises reject later as unhandled rejections misattributed to whichever test is running by
+      // then.
+      releaseGenerationTableLock();
+      await Promise.allSettled([lockTxDone, reservePromiseA, reservePromiseB]);
+    }
+
+    const [resultA, resultB] = await Promise.all([reservePromiseA, reservePromiseB]);
+
+    const results = [resultA, resultB];
+    const succeeded = results.filter((r) => 'generationId' in r);
+    const rejected = results.filter((r) => 'rejected' in r);
+    expect(succeeded).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]).toEqual({ rejected: true, reason: 'global_budget_exceeded' });
+
+    // Direct evidence of no overspend (not just a count of outcomes): the sum of reservedAmountMicros
+    // across all OPEN reservations for this period never exceeds the GLOBAL limit of 150 — exactly
+    // one reservation of 100 went through, not two.
+    const openReservationSum = await prisma.usageReservation.aggregate({
+      where: { status: 'OPEN', periodMonth: CURRENT_PERIOD },
+      _sum: { reservedAmountMicros: true },
+    });
+    expect(openReservationSum._sum.reservedAmountMicros).toBe(100n);
   });
 
   it('replaying the same (conversationId, idempotencyKey) pair returns the existing generation id instead of a rejection, while the original is still RESERVED', async () => {

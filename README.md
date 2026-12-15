@@ -36,30 +36,44 @@ does.
 
 ## Running the tests
 
-`packages/shared` must be built at least once before `apps/api`/`apps/web`'s own tests or
-typecheck can resolve `@dgta/shared` (both depend on its `dist/`, which is gitignored and not
-rebuilt automatically by `pnpm -r test`/`typecheck` on their own):
+```sh
+bin/run-tests                                                   # unit/integration tests across every package
+bin/run-e2e                                                     # Playwright end-to-end suite
+```
+
+Both scripts handle every precondition automatically: starting/validating Postgres + Mailpit
+(`bin/dev-up`), checking `DATABASE_URL_TEST` is set in `.env`, and building `packages/shared`
+(`apps/api`/`apps/web` resolve `@dgta/shared` from its gitignored `dist/`, not from source — this
+isn't rebuilt automatically by `pnpm -r test`/`typecheck` on their own). `bin/run-e2e` additionally
+migrates and seeds the **main** dev database (`DATABASE_URL`, not `DATABASE_URL_TEST`) — the e2e
+suite drives the real API dev server, which expects the seeded `dgta-assistant`. Both support
+`--help` for the exact details, and `-- <args>` to forward extra arguments (e.g. a single test file,
+or `--headed` for Playwright).
+
+Equivalently, by hand:
 
 ```sh
 pnpm --filter @dgta/shared build
-pnpm -r test                                                    # unit/integration tests across every package
+pnpm -r test
 pnpm -r typecheck
 pnpm -r lint
+pnpm --filter @dgta/web exec playwright install chromium        # one-time: the matching browser binary isn't installed with the package
+pnpm --filter @dgta/web test:e2e
 ```
 
 Re-run `pnpm --filter @dgta/shared build` any time you change something under
 `packages/shared/src` and only then run `apps/api`/`apps/web`'s tests directly (rather than
 through `pnpm dev`, which keeps it rebuilt automatically via its own watch mode).
 
+`bin/run-tests.test.sh` and `bin/run-e2e.test.sh` are these two scripts' own automated tests (fully
+mocked — no real Docker/Postgres/browser involved), run via `pnpm test:scripts` alongside
+`bin/init-env`'s and `bin/dev-up`'s.
+
 ### End-to-end tests
 
-```sh
-pnpm --filter @dgta/web exec playwright install chromium        # one-time: the matching browser binary isn't installed with the package
-pnpm --filter @dgta/web test:e2e
-```
-
-This starts its own `apps/api`/`apps/web` dev servers against the same Postgres/Mailpit containers
-`bin/dev-up` starts, so those must already be running first.
+`bin/run-e2e` starts its own `apps/api`/`apps/web` dev servers against the same Postgres/Mailpit
+containers `bin/dev-up` starts, so those must already be running first (it runs `bin/dev-up`
+itself, so this is automatic).
 
 **Caveat:** `POST /api/auth/magic-link` is rate-limited to 5 requests per 15 minutes per IP, and
 every local test run shares `127.0.0.1`. Running this e2e suite repeatedly in a short window — or

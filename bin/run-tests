@@ -1,0 +1,137 @@
+#!/bin/sh
+# run-tests - run dgta-ai-service's unit/integration test suite with every
+# required precondition handled automatically.
+#
+# Before this script existed, running `pnpm -r test` cold after a fresh
+# checkout/install failed in two separate, non-obvious ways (both hit in
+# practice): `packages/shared`'s build output isn't present yet (apps/api
+# and apps/web resolve @dgta/shared from its gitignored dist/, not from
+# source), and apps/api's vitest config refuses to start at all unless
+# DATABASE_URL_TEST is set in .env (a different variable than the main
+# DATABASE_URL). This script checks/fixes both before running tests.
+#
+# USAGE
+#     bin/run-tests
+#     bin/run-tests --help
+#     bin/run-tests -- <extra vitest args, forwarded to every workspace>
+#
+# WHAT IT DOES
+#     1. bin/dev-up (idempotent - starts/validates local Postgres + Mailpit,
+#        creates + migrates the test database)
+#     2. Verifies DATABASE_URL_TEST is set in .env (hard requirement of
+#        apps/api's vitest config) - fails fast with the exact fix otherwise
+#     3. pnpm --filter @dgta/shared build
+#     4. pnpm -r test [-- <extra args>]
+#
+# OPTIONS
+#     -h, --help   Show this help and exit.
+#     --           Everything after this is passed through verbatim to
+#                  `pnpm -r test` (e.g. a single test file path).
+#
+# EXAMPLE
+#     bin/run-tests
+#     bin/run-tests -- src/modules/conversations/stream.test.ts
+#
+# REQUIRES
+#     Docker with the `docker compose` plugin, pnpm, a .env with
+#     DATABASE_URL_TEST set (run `bin/init-env` if you don't have a .env
+#     yet).
+#
+# This is run as part of `pnpm test:scripts` (see package.json: that run
+# covers only this script's own argument handling, via mocks - not a real
+# Postgres), or directly as shown above.
+
+set -eu
+
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
+
+print_help() {
+    cat <<'EOF'
+run-tests - run the unit/integration test suite with every required
+precondition handled automatically
+
+USAGE
+    bin/run-tests
+    bin/run-tests --help
+    bin/run-tests -- <extra vitest args, forwarded to every workspace>
+
+WHAT IT DOES
+    1. bin/dev-up (starts/validates local Postgres + Mailpit, creates +
+       migrates the test database)
+    2. Verifies DATABASE_URL_TEST is set in .env
+    3. pnpm --filter @dgta/shared build
+    4. pnpm -r test [-- <extra args>]
+
+OPTIONS
+    -h, --help   Show this help and exit.
+    --           Everything after this is passed through verbatim to
+                  `pnpm -r test`.
+
+EXAMPLE
+    bin/run-tests
+    bin/run-tests -- src/modules/conversations/stream.test.ts
+
+REQUIRES
+    Docker with the `docker compose` plugin, pnpm, a .env with
+    DATABASE_URL_TEST set (run `bin/init-env` if you don't have a .env yet).
+EOF
+}
+
+passthrough_args=""
+for arg in "$@"; do
+    if [ "$arg" = "-h" ] || [ "$arg" = "--help" ]; then
+        print_help
+        exit 0
+    fi
+done
+
+# Keep everything from "--" onward (if present) to forward to `pnpm -r test`.
+# Anything before an unrecognized "--" literal, or any option that isn't
+# -h/--help, is rejected - this script takes no options of its own.
+seen_separator=0
+for arg in "$@"; do
+    if [ "$seen_separator" = 1 ]; then
+        passthrough_args="$passthrough_args $arg"
+        continue
+    fi
+    if [ "$arg" = "--" ]; then
+        seen_separator=1
+        continue
+    fi
+    echo "run-tests: unknown option: $arg" >&2
+    echo "Run 'bin/run-tests --help' for usage." >&2
+    exit 1
+done
+
+if ! command -v pnpm >/dev/null 2>&1; then
+    echo "run-tests: pnpm is required but was not found on PATH." >&2
+    exit 1
+fi
+
+if [ ! -f "$repo_root/.env" ]; then
+    echo "run-tests: no .env found at repo root. Run 'bin/init-env' first." >&2
+    exit 1
+fi
+
+database_url_test=$(awk '/^DATABASE_URL_TEST=/{sub(/^DATABASE_URL_TEST=/, ""); print; exit}' "$repo_root/.env")
+if [ -z "$database_url_test" ]; then
+    echo "run-tests: DATABASE_URL_TEST is not set in .env - apps/api's test suite refuses to" >&2
+    echo "start without it (it's a separate variable from DATABASE_URL, pointed at a throwaway" >&2
+    echo "test database). Add it, e.g.:" >&2
+    echo "  echo 'DATABASE_URL_TEST=postgresql://dgta:dgta@localhost:${DB_PORT:-55432}/dgta_ai_service_test' >> .env" >&2
+    exit 1
+fi
+
+"$script_dir/dev-up"
+
+echo "Building @dgta/shared (apps/api and apps/web resolve it from dist/, not source)..."
+pnpm --filter @dgta/shared build
+
+echo "Running tests across every workspace..."
+if [ -n "$passthrough_args" ]; then
+    # shellcheck disable=SC2086
+    pnpm -r test -- $passthrough_args
+else
+    pnpm -r test
+fi

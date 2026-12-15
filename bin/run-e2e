@@ -1,0 +1,167 @@
+#!/bin/sh
+# run-e2e - run dgta-ai-service's Playwright end-to-end suite with every
+# required precondition handled automatically.
+#
+# USAGE
+#     bin/run-e2e
+#     bin/run-e2e --help
+#     bin/run-e2e -- <extra playwright args, e.g. a spec file or --headed>
+#
+# WHAT IT DOES
+#     1. bin/dev-up (starts/validates local Postgres + Mailpit, creates +
+#        migrates the test database)
+#     2. Migrates AND seeds the MAIN dev database (DATABASE_URL, not
+#        DATABASE_URL_TEST) - the e2e suite drives the real API dev server,
+#        which connects to DATABASE_URL, and expects the assistant seeded
+#        there (slug `dgta-assistant`, see apps/api/prisma/seed.ts). Both
+#        commands are idempotent/safe to re-run (seed.ts upserts by email).
+#     3. Installs the Playwright Chromium browser binary, only if it isn't
+#        already installed (the browser binary ships separately from the
+#        npm package and isn't pulled in by `pnpm install`)
+#     4. pnpm --filter @dgta/shared build
+#     5. pnpm --filter @dgta/web test:e2e [-- <extra args>]
+#
+# OPTIONS
+#     -h, --help   Show this help and exit.
+#     --           Everything after this is passed through verbatim to
+#                  `playwright test` (e.g. a spec file path, --headed).
+#
+# EXAMPLE
+#     bin/run-e2e
+#     bin/run-e2e -- --headed
+#
+# CAVEAT
+#     POST /api/auth/magic-link is rate-limited to 5 requests per 15
+#     minutes per IP, and every local run shares 127.0.0.1 - running this
+#     suite repeatedly in a short window can exhaust that limit. See
+#     README.md's "End-to-end tests" section.
+#
+# REQUIRES
+#     Docker with the `docker compose` plugin, pnpm, a .env with
+#     DATABASE_URL_TEST set (run `bin/init-env` if you don't have a .env
+#     yet).
+#
+# This is run as part of `pnpm test:scripts` (see package.json: that run
+# covers only this script's own argument handling and the browser-install
+# check, via mocks - never a real browser or Postgres), or directly as
+# shown above.
+
+set -eu
+
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
+
+print_help() {
+    cat <<'EOF'
+run-e2e - run the Playwright end-to-end suite with every required
+precondition handled automatically
+
+USAGE
+    bin/run-e2e
+    bin/run-e2e --help
+    bin/run-e2e -- <extra playwright args, e.g. a spec file or --headed>
+
+WHAT IT DOES
+    1. bin/dev-up (starts/validates local Postgres + Mailpit, creates +
+       migrates the test database)
+    2. Migrates AND seeds the MAIN dev database (needed: the e2e suite
+       drives the real API dev server, which expects the seeded
+       `dgta-assistant`)
+    3. Installs the Playwright Chromium browser binary, only if missing
+    4. pnpm --filter @dgta/shared build
+    5. pnpm --filter @dgta/web test:e2e [-- <extra args>]
+
+OPTIONS
+    -h, --help   Show this help and exit.
+    --           Everything after this is passed through verbatim to
+                  `playwright test`.
+
+EXAMPLE
+    bin/run-e2e
+    bin/run-e2e -- --headed
+
+CAVEAT
+    POST /api/auth/magic-link is rate-limited to 5 requests per 15 minutes
+    per IP, and every local run shares 127.0.0.1 - running this suite
+    repeatedly in a short window can exhaust that limit. See README.md's
+    "End-to-end tests" section.
+
+REQUIRES
+    Docker with the `docker compose` plugin, pnpm, a .env with
+    DATABASE_URL_TEST set (run `bin/init-env` if you don't have a .env yet).
+EOF
+}
+
+passthrough_args=""
+for arg in "$@"; do
+    if [ "$arg" = "-h" ] || [ "$arg" = "--help" ]; then
+        print_help
+        exit 0
+    fi
+done
+
+seen_separator=0
+for arg in "$@"; do
+    if [ "$seen_separator" = 1 ]; then
+        passthrough_args="$passthrough_args $arg"
+        continue
+    fi
+    if [ "$arg" = "--" ]; then
+        seen_separator=1
+        continue
+    fi
+    echo "run-e2e: unknown option: $arg" >&2
+    echo "Run 'bin/run-e2e --help' for usage." >&2
+    exit 1
+done
+
+if ! command -v pnpm >/dev/null 2>&1; then
+    echo "run-e2e: pnpm is required but was not found on PATH." >&2
+    exit 1
+fi
+
+if [ ! -f "$repo_root/.env" ]; then
+    echo "run-e2e: no .env found at repo root. Run 'bin/init-env' first." >&2
+    exit 1
+fi
+
+database_url_test=$(awk '/^DATABASE_URL_TEST=/{sub(/^DATABASE_URL_TEST=/, ""); print; exit}' "$repo_root/.env")
+if [ -z "$database_url_test" ]; then
+    echo "run-e2e: DATABASE_URL_TEST is not set in .env - the e2e suite seeds directly into" >&2
+    echo "the test database and needs it. Add it, e.g.:" >&2
+    echo "  echo 'DATABASE_URL_TEST=postgresql://dgta:dgta@localhost:${DB_PORT:-55432}/dgta_ai_service_test' >> .env" >&2
+    exit 1
+fi
+
+"$script_dir/dev-up"
+
+if [ -d "$repo_root/apps/api/node_modules/@prisma/client" ]; then
+    echo "Migrating and seeding the main dev database (needed by the e2e suite)..."
+    pnpm --filter @dgta/api exec prisma migrate deploy
+    pnpm --filter @dgta/api exec tsx prisma/seed.ts
+else
+    echo "run-e2e: apps/api/node_modules/@prisma/client not found - run 'pnpm install' first." >&2
+    exit 1
+fi
+
+chromium_dir=$(find "$repo_root/apps/web/node_modules/.cache/ms-playwright" -maxdepth 1 -type d -name 'chromium-*' 2>/dev/null | head -1)
+if [ -z "$chromium_dir" ]; then
+    chromium_dir=$(find "$HOME/Library/Caches/ms-playwright" "$HOME/.cache/ms-playwright" -maxdepth 1 -type d -name 'chromium-*' 2>/dev/null | head -1)
+fi
+if [ -z "$chromium_dir" ]; then
+    echo "Installing Playwright's Chromium browser binary (not found in any cache dir)..."
+    pnpm --filter @dgta/web exec playwright install chromium
+else
+    echo "Playwright Chromium browser binary already installed, skipping install."
+fi
+
+echo "Building @dgta/shared (apps/web resolves it from dist/, not source)..."
+pnpm --filter @dgta/shared build
+
+echo "Running end-to-end tests..."
+if [ -n "$passthrough_args" ]; then
+    # shellcheck disable=SC2086
+    pnpm --filter @dgta/web test:e2e -- $passthrough_args
+else
+    pnpm --filter @dgta/web test:e2e
+fi

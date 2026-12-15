@@ -132,9 +132,11 @@ incident in a sibling project's history.
 `bin/deploy-remote.test.sh` is a scripted integration test suite for the blue-green mechanism
 itself (first deploy, a cutover under live load with a zero-downtime assertion, a forced
 health-check failure's rollback, and always-on-service config-drift detection), run against real
-local Docker. It is **not** part of `pnpm test:scripts` (it builds real images and takes real
-time) — run it explicitly: `bin/deploy-remote.test.sh`.
+local Docker — confirmed passing, including a real 113-request/0-failure cutover measurement. It
+is **not** part of `pnpm test:scripts` (it builds real images and takes real time) — run it
+explicitly: `bin/deploy-remote.test.sh`.
 
 See `docs/superpowers/plans/2026-12-15-phase-2-blue-green-deploy.md` for the full design reasoning,
-every gotcha found while building this, and — important — exactly which parts have been executed
-and verified versus written/reasoned-through but not yet run end-to-end.
+every gotcha found while building this, and exactly what has been executed and verified (the
+blue-green mechanism itself, end-to-end) versus what hasn't (`bin/deploy`'s SSH half — no real
+remote host was available to test against).

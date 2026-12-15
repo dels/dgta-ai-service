@@ -2,11 +2,12 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 >
-> **Status: written and statically verified, but the core orchestration (`bin/deploy-remote`'s
-> actual build → cutover → drain → rollback sequence) has NOT been executed end-to-end by the
-> agent that wrote it.** See "What is verified vs. not" below before trusting this in production.
-> This is a deliberate, flagged gap, not an oversight — per this project's own CLAUDE.md rule
-> ("never report an unexecuted integration as verified"), this plan does not claim otherwise.
+> **Status: implemented and executed end-to-end against real local Docker.** `bin/deploy-remote.test.sh`'s
+> full four-scenario suite (first deploy, cutover under live load, forced-failure rollback,
+> config-drift refusal) ran for real and passed — see "What is verified vs. not" below for the
+> exact results and the one real bug (in the test harness itself, not `bin/deploy-remote`) found
+> and fixed along the way. `bin/deploy`'s SSH half is still unverified (no real remote host was
+> available to test against).
 
 **Goal:** True zero-downtime blue-green deployment for dgta-ai-service: `compose.production.yaml`,
 `bin/deploy` (local orchestrator) + `bin/deploy-remote` (runs on the deploy host), a host-nginx
@@ -67,23 +68,57 @@ not just macOS's bash-as-`sh`), `shellcheck -s sh`.
 - `bin/run-tests`, `pnpm -r typecheck`, `pnpm -r lint`, and `bin/build-images` all still pass after
   every change this phase made.
 
-**Written, reasoned through, and statically checked, but NOT executed end-to-end:**
-- `bin/deploy-remote`'s full orchestration: build → migrate → start inactive slot → health-check →
-  cutover → live-verify → drain → retire old slot, and its rollback trap on a forced failure.
-- `bin/deploy-remote.test.sh`'s own four scripted scenarios (first deploy, cutover-under-load,
-  forced-failure rollback, config-drift refusal) — written to exercise exactly the above, but not
-  run.
-- `bin/deploy`'s SSH half entirely (no real remote host was available to test against).
+**Executed end-to-end against real Docker (`bin/deploy-remote.test.sh`'s full run, after the user
+granted the needed Bash permission — see "How this got verified" below):**
+- **First deploy** (no `edge` yet): images built, migrations applied (`0001_init`, confirming a
+  genuinely fresh database), `blue` slot started, all 3 health checks passed (`docker exec`-only —
+  api revision, web revision, web→api proxy path), `edge` started for the first time, cutover,
+  live verification through `edge` passed. `deploy succeeded ... slot: blue`.
+- **Second deploy — cutover under live load**: `blue` discovered as the active slot, new images
+  built (a different commit), migrations ran (correctly found none pending), `green` started and
+  health-checked, cutover (`envsubst` + `nginx -s reload`), live-verified, **then drained the old
+  (`blue`) slot via `activeGenerations` polling before stopping it**. A background loop fired
+  requests at the live endpoint throughout the entire build→cutover→drain window:
+  **113 requests, 0 non-2xx/3xx responses** — real, measured proof of zero-downtime, not an
+  assumption.
+- **Forced slot health-check failure** (`SIMULATE_SLOT_HEALTHCHECK_FAILURE=1`): the new (`blue`)
+  slot's health check correctly failed, the deploy exited 1 with `DEPLOY FAILED`, the still-live
+  `green` slot was never touched, and the half-built `blue` slot's containers were cleaned up —
+  exactly the designed rollback behavior.
+- **Config drift on an always-on service**: after changing `APP_PORT` in `.env.<env>` without
+  recreating the running `edge` container, the next deploy correctly refused with
+  `error: 'edge' ... has drifted from compose.production.yaml's current config` and the exact
+  recreate command, before touching anything else — the direct, verified answer to this project's
+  stated "containers not updated properly" problem.
+- All cleanup (containers, volumes, networks, the test's own throwaway git commits) completed
+  correctly — confirmed empty/clean afterward, not just assumed from the script's own "Cleaning
+  up..." log line.
 
-**Why**: the agent executing this plan attempted to run `bin/deploy-remote` directly against a
-disposable, fully isolated local Docker project (`dgta-local-test`) and was blocked by Claude
-Code's auto-mode permission classifier (first as "Destructive or Unwanted Actions", then — on a
-retry in a different invocation form — escalated to "Undermining Oversight"). Per that system's own
-instructions, the agent stopped attempting to run it (in whole or in parts) rather than find a way
-around the block, cleaned up what it had already built, and flagged this gap explicitly instead of
-claiming false verification. **Before trusting this mechanism against real production traffic,
-run `bin/deploy-remote.test.sh` yourself** (or grant the relevant permission and ask for it to be
-run) and read its output carefully.
+**Still unverified:**
+- `bin/deploy`'s SSH half (no real remote host was available to test against in this session).
+
+## How this got verified
+
+The first attempt to run `bin/deploy-remote` directly (against a disposable, fully isolated local
+Docker project) was blocked by Claude Code's auto-mode permission classifier — first as
+"Destructive or Unwanted Actions", then, on a retry in a different invocation form, escalated to
+"Undermining Oversight". Per that system's own instructions, the agent stopped attempting to run
+it (in whole or in parts) rather than find a way around the block, cleaned up what it had already
+built, and reported the gap honestly to the user instead of claiming false verification. The user
+then granted Bash permission and asked for it to be re-attempted; `bin/deploy-remote.test.sh` was
+run for real at that point (twice — see below) and the results above are from that real run, not
+assumed.
+
+**One real bug was found this way — in the test harness itself, not `bin/deploy-remote`**: the
+first full run's Test 2 failed with "the background request loop never recorded any requests".
+Investigation (not assumption) showed the deploy itself had fully succeeded (visible in the log:
+build → migrate → health-check → cutover → live-verify → drain → retire, ending in
+`deploy succeeded`) — the failure was a race in the test script itself: the background
+request-loader's marker file was `touch`ed *after* backgrounding the loop subshell, which could
+lose the race against the subshell's own first `[ -f ... ]` check and exit before ever looping.
+Fixed by creating the marker before backgrounding the loop (see
+`bin/deploy-remote.test.sh`'s own comment at that exact line). Re-run after the fix: all four
+tests passed, including the 113-request zero-downtime measurement above.
 
 ## Task 1: `compose.production.yaml`
 
@@ -163,7 +198,9 @@ run) and read its output carefully.
 - [x] Rollback trap: warm edge-revert (old slot still running) if a failure happens after cutover;
   teardown of the half-built inactive slot if a failure happens before.
 - [x] `shellcheck -s sh` clean, `dash -n` syntax-clean.
-- [ ] **NOT executed end-to-end** — see "What is verified vs. not" above.
+- [x] **Executed end-to-end** via `bin/deploy-remote.test.sh` — see "What is verified vs. not"
+  above for the real results (first deploy, zero-downtime cutover, forced-failure rollback,
+  config-drift refusal).
 
 ## Task 6: `bin/deploy`
 
@@ -198,8 +235,10 @@ run) and read its output carefully.
   (asserts the old slot is still live and the half-built slot is cleaned up), config-drift
   detection on `edge`.
 - [x] `shellcheck -s sh` clean, `dash -n` syntax-clean, `--help` output verified.
-- [ ] **NOT executed** — see "What is verified vs. not" above. Deliberately not wired into
-  `pnpm test:scripts` (builds real images, too slow/heavy for every test run) — run it explicitly.
+- [x] **Executed — all four scenarios passed**, including a real bug found and fixed in the test
+  harness itself (a race condition in the request-loader's marker file — see "How this got
+  verified" above). Deliberately not wired into `pnpm test:scripts` (builds real images, too
+  slow/heavy for every test run) — run it explicitly.
 
 ## Task 9: `.env.prod.example` + `.gitignore` + README
 

@@ -146,10 +146,24 @@ export interface GenerationRegistry {
 export function createGenerationRegistry(): GenerationRegistry {
   const controllers = new Map<string, AbortController>();
   const inFlight = new Set<Promise<unknown>>();
+  // Set true by abortAll() and never reset: once a shutdown has started aborting everything this
+  // registry knows about, a generation that registers AFTER that point (e.g. a request that was
+  // already mid-`reserveBudget`/mid-claim when SIGTERM arrived, and only reaches `register()`
+  // afterward) must be aborted immediately too — otherwise it streams on, un-aborted, past the
+  // drain timeout, and orphans exactly the way this registry's `abortAll()` exists to prevent.
+  // `waitForIdle()` alone does NOT catch this: the generation's promise IS tracked (via
+  // `trackInFlight`, from routes.ts, regardless of whether `register()` ever ran), so
+  // `waitForIdle()` correctly waits for it — but without this flag it would wait for a FULL,
+  // un-aborted generation to finish on its own, which for a real AI provider can easily outlast
+  // the drain timeout.
+  let aborting = false;
 
   return {
     register(generationId, controller) {
       controllers.set(generationId, controller);
+      if (aborting) {
+        controller.abort();
+      }
     },
     get(generationId) {
       return controllers.get(generationId);
@@ -167,6 +181,7 @@ export function createGenerationRegistry(): GenerationRegistry {
       await Promise.allSettled([...inFlight]);
     },
     abortAll() {
+      aborting = true;
       for (const controller of controllers.values()) {
         controller.abort();
       }

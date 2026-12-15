@@ -1125,6 +1125,17 @@ describe('GenerationRegistry.abortAll (Fix 4: ordinary shutdown must actually dr
     const registry = createGenerationRegistry();
     expect(() => registry.abortAll()).not.toThrow();
   });
+
+  it('aborts a generation registered AFTER abortAll() has already run — a late-arriving request (e.g. mid-reserveBudget when shutdown started) must not stream on un-aborted', () => {
+    const registry = createGenerationRegistry();
+    registry.abortAll(); // Nothing registered yet — simulates shutdown starting before this request reached register().
+
+    const lateController = new AbortController();
+    expect(lateController.signal.aborted).toBe(false);
+    registry.register('late-gen', lateController);
+
+    expect(lateController.signal.aborted).toBe(true);
+  });
 });
 
 describe('AI provider identity guard (Fix 1: assistantVersion.provider must match the wired AIProvider.id)', () => {

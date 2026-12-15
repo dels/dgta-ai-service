@@ -229,8 +229,14 @@ export function createApp(deps: {
       prisma,
       clock,
       env,
-      magicLinkStrategy,
       sessions,
+      // Fix 3 of the final whole-branch review (docs/decisions.md): magic-link's routes used to
+      // stay mounted regardless of `env.authMode`, which — combined with magic-link resolving a
+      // user purely by `User.email` and OIDC not checking `email_verified` — enabled a real
+      // account-confusion path. `AUTH_MODE` is a mutually exclusive `z.enum(['magic-link',
+      // 'oidc'])` (env.ts), so only mount magic-link's routes when it ISN'T 'oidc' — the same
+      // "undefined -> not registered -> 404s" pattern already used for `oidcStrategy` below.
+      ...(env.authMode !== 'oidc' ? { magicLinkStrategy } : {}),
       ...(deps.oidcStrategy !== undefined ? { oidcStrategy: deps.oidcStrategy } : {}),
     }),
   );

@@ -258,7 +258,17 @@ export class OidcStrategy implements AuthStrategy {
     }
 
     const sub = claims.sub;
-    let email = typeof claims.email === 'string' ? claims.email : undefined;
+    let email: string | undefined;
+    // Tracked from the SAME claims source `email` itself came from (the ID token, or the
+    // userinfo fallback below) — never defaulted independently, since an IdP that nests `email`
+    // in userinfo very likely nests `email_verified` there too, and checking the wrong source
+    // would silently read "claim not present here" rather than the IdP's real answer.
+    let emailVerified: unknown;
+
+    if (typeof claims.email === 'string') {
+      email = claims.email;
+      emailVerified = claims.email_verified;
+    }
 
     // oidc-provider (like many real IdPs) defaults `conformIdTokenClaims:
     // true`, which keeps scope-requested claims like `email` out of the
@@ -268,11 +278,35 @@ export class OidcStrategy implements AuthStrategy {
     if (email === undefined) {
       const userInfo = await client.fetchUserInfo(config, tokens.access_token, sub);
       const userInfoEmail: unknown = userInfo['email'];
-      email = typeof userInfoEmail === 'string' ? userInfoEmail : undefined;
+      if (typeof userInfoEmail === 'string') {
+        email = userInfoEmail;
+        emailVerified = userInfo['email_verified'];
+      }
     }
 
     if (email === undefined) {
       throw new OidcLoginRejectedError('OIDC identity provider did not return an email claim for this user');
+    }
+
+    // Standard OIDC `email_verified` claim (OIDC Core 1.0 §5.1): accepted ONLY when it is
+    // explicitly `true`. This app's CLAUDE.md forbids replacing a missing security decision with
+    // an insecure default, so both of the other two cases this `!== true` check covers are
+    // rejected, not just the obvious one:
+    //  - `false`: the IdP explicitly told us this address is unverified — accepting it would let
+    //    an attacker who merely controls an unverified mailbox at the IdP register someone else's
+    //    real email and create a local `User` row for it before the real owner ever logs in (the
+    //    account-confusion path this whole fix closes).
+    //  - absent entirely (`undefined`): some real IdPs never set this claim at all rather than
+    //    ever setting it `false` — genuinely ambiguous whether that should mean "trust it" or
+    //    "don't", documented here as a judgment call rather than silently picked: this fails
+    //    closed (treats absent the same as `false`) per the same CLAUDE.md rule, at the cost of
+    //    rejecting every login from an IdP that simply never reports this claim. An operator
+    //    integrating such an IdP needs a different, explicit decision (and likely a config
+    //    escape hatch) that is out of scope for this fix — see docs/follow-ups.md.
+    if (emailVerified !== true) {
+      throw new OidcLoginRejectedError(
+        'OIDC identity provider did not confirm this email address is verified (email_verified was not true)',
+      );
     }
 
     return this.upsertUser(sub, normalizeEmail(email));

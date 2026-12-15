@@ -58,8 +58,11 @@ afterEach(async () => {
  * waiting. The mock IdP this starts is stopped automatically — see
  * `mockIdpsToStop`/`afterEach` above.
  */
-async function oidcAppWith(clock: ManualClock = new ManualClock(new Date('2026-01-01T00:00:00Z'))) {
-  const mockIdp = await startMockOidcProvider('http://localhost:5173/api/auth/oidc/callback', clock);
+async function oidcAppWith(
+  clock: ManualClock = new ManualClock(new Date('2026-01-01T00:00:00Z')),
+  mockIdpOptions: { emailVerified?: boolean | 'omit' } = {},
+) {
+  const mockIdp = await startMockOidcProvider('http://localhost:5173/api/auth/oidc/callback', clock, mockIdpOptions);
   mockIdpsToStop.push(mockIdp);
 
   const strategy = new OidcStrategy(getTestPrisma(), clock, {
@@ -425,5 +428,39 @@ describe('OIDC auth routes', () => {
     expect(callbackRes.status).toBe(401);
     const cookies = setCookieHeaders(callbackRes);
     expect(cookies.some((c) => c.startsWith('dgta_session='))).toBe(false);
+  });
+
+  it('rejects a callback with 401 when the IdP reports email_verified: false (Fix 3 of the final whole-branch review, docs/decisions.md)', async () => {
+    const { app, mockIdp } = await oidcAppWith(undefined, { emailVerified: false });
+
+    const loginRes = await request(app).get('/api/auth/oidc/login');
+    const authorizationUrl = loginRes.headers['location'] as string;
+    const preSessionCookie = cookieHeaderFrom(setCookieHeaders(loginRes));
+
+    const { code, returnedState } = await loginAsTestUser(mockIdp.issuerUrl, authorizationUrl);
+
+    const callbackRes = await request(app)
+      .get('/api/auth/oidc/callback')
+      .query({ code, state: returnedState })
+      .set('Cookie', preSessionCookie);
+
+    expect(callbackRes.status).toBe(401);
+    const cookies = setCookieHeaders(callbackRes);
+    expect(cookies.some((c) => c.startsWith('dgta_session='))).toBe(false);
+    expect(await getTestPrisma().user.count()).toBe(0);
+  });
+});
+
+describe('magic-link routes are unmounted when env.authMode is "oidc" (Fix 3 of the final whole-branch review, docs/decisions.md)', () => {
+  it('POST /api/auth/magic-link 404s in oidc mode', async () => {
+    const { app } = await oidcAppWith();
+    const res = await request(app).post('/api/auth/magic-link').send({ email: 'someone@example.com' });
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/auth/verify 404s in oidc mode', async () => {
+    const { app } = await oidcAppWith();
+    const res = await request(app).post('/api/auth/verify').send({ token: 'irrelevant' });
+    expect(res.status).toBe(404);
   });
 });

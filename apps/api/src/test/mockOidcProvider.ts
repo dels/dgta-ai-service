@@ -214,7 +214,19 @@ export async function startMockOidcProvider(
   // same injected `Clock` (typically the test's own `ManualClock`) the rest
   // of that test uses, never a fresh real-time source.
   clock: Clock,
+  options: {
+    /**
+     * Controls the `email_verified` claim `findAccount`'s `claims()` returns (Fix 3 of the final
+     * whole-branch review, docs/decisions.md — `oidcStrategy.ts` now rejects a login unless this
+     * is exactly `true`). `true` (the default, matching every pre-existing test's expectation),
+     * `false` (an IdP that explicitly reports an unverified email), or `'omit'` (an IdP that
+     * leaves the claim out entirely — some real IdPs never set it at all, as opposed to ever
+     * setting it `false`; `oidcStrategy.ts`'s doc comment explains why this fails closed too).
+     */
+    emailVerified?: boolean | 'omit';
+  } = {},
 ): Promise<MockOidcProviderHandle> {
+  const emailVerified = options.emailVerified ?? true;
   const clientId = 'test-client';
   const clientSecret = 'test-client-secret';
 
@@ -256,7 +268,9 @@ export async function startMockOidcProvider(
       return {
         accountId: sub,
         claims() {
-          return { sub, email: TEST_USER_EMAIL, email_verified: true };
+          return emailVerified === 'omit'
+            ? { sub, email: TEST_USER_EMAIL }
+            : { sub, email: TEST_USER_EMAIL, email_verified: emailVerified };
         },
       };
     },

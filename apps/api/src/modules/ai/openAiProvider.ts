@@ -186,8 +186,8 @@ function mapCitation(
 /**
  * Wraps the `openai` SDK's Responses API streaming to translate OpenAI's real stream
  * event types (`response.output_text.delta`, `response.completed`, etc. — confirmed
- * against the installed `openai@7.74.0` SDK's own shipped type declarations, see
- * task-10-report.md) into this module's `AIStreamEvent` union.
+ * against the installed `openai@7.74.0` SDK's own shipped type declarations, not assumed
+ * from documentation) into this module's `AIStreamEvent` union.
  */
 export class OpenAIProvider implements AIProvider {
   readonly id = 'openai' as const;

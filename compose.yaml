@@ -1,8 +1,7 @@
 services:
   postgres:
     # Current-stable major at execution time (2026-12-13) is 19, not the plan
-    # doc's nominal 17 — see docs/decisions.md note to be added in Plan 3, and
-    # task-2-report.md for the verification. Keeping the "-alpine" minor/patch
+    # doc's nominal 17 — see docs/decisions.md. Keeping the "-alpine" minor/patch
     # floating, as the plan directs.
     image: postgres:19-alpine
     environment:

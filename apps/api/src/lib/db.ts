@@ -5,7 +5,7 @@ import type { AppEnv } from '../config/env.js';
 /**
  * Lazily-constructed `PrismaClient` singleton for the running process.
  * Prisma 7.10.1 throws immediately if constructed without an explicit
- * driver adapter (see interfaces-so-far.md, Task 3) — this is the one place
+ * driver adapter — this is the one place
  * in non-test runtime code that builds that adapter, mirroring
  * `apps/api/src/test/testPrisma.ts`'s pattern for the test database.
  *

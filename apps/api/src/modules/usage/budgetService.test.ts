@@ -303,9 +303,10 @@ describe('reserveBudget', () => {
   /**
    * This test exercises the REAL race window Postgres actually schedules between two concurrent
    * `reserveBudget` calls, which is valuable (it's the closest thing to the real production
-   * scenario) but, per task-11-report.md, only reproduces a GLOBAL-lock-removal regression
-   * probabilistically (measured at 6/20 runs, ~30%, without an injected delay widening the window)
-   * — a real regression in the lock could pass CI undetected most of the time. Kept alongside the
+   * scenario) but only reproduces a GLOBAL-lock-removal regression probabilistically (measured at
+   * 6/20 runs, ~30%, without an injected delay widening the window — see commit 2a901c8, which
+   * replaced an even less reliable version of this test with the deterministic one below) — a real
+   * regression in the lock could pass CI undetected most of the time. Kept alongside the
    * DETERMINISTIC version below (which constructs the race window itself, rather than hoping to
    * land in it) rather than replaced by it, since this one covers the unmodified, natural code path
    * with nothing artificial interposed.
@@ -350,8 +351,8 @@ describe('reserveBudget', () => {
   });
 
   /**
-   * Deterministic hardening pass for the invariant above (added per task-11-report.md's "known
-   * gaps" section and a later review — see that file's "Fix pass" section for the full writeup).
+   * Deterministic hardening pass for the invariant above (added in commit 2a901c8, during a later
+   * review of this task that found the probabilistic test above insufficient on its own).
    * `reserveBudget`'s correctness depends entirely on the GLOBAL `UsageBudget` row's
    * `SELECT ... FOR UPDATE` lock serializing every reservation attempt system-wide; the test above
    * only catches a lock-removal regression ~30% of the time because it waits for Postgres to
@@ -392,7 +393,7 @@ describe('reserveBudget', () => {
    *          successes for one member at a limit of 1, the exact bug this lock exists to prevent.
    *
    * Verified empirically while writing this test (10 runs each way, not a single run extrapolated —
-   * see task-11-report.md's "Fix pass" section for the exact commands and output): with the GLOBAL
+   * see commit 2a901c8 for the exact commands and output this evidence came from): with the GLOBAL
    * lock's `SELECT ... FOR UPDATE` statement commented out in `reserveBudget`, this test failed
    * 10/10 runs; with it restored, this test passed 10/10 runs.
    *
@@ -520,9 +521,8 @@ describe('reserveBudget', () => {
   });
 
   /**
-   * Cross-member GLOBAL-budget-sum regression test — added per an independent re-review of this
-   * task (see task-11-report.md's "Fix pass: deterministic cross-member GLOBAL-budget-sum
-   * regression test" section for the full writeup). Every test above this one, including the
+   * Cross-member GLOBAL-budget-sum regression test — added in commit 6220d7b, per an independent
+   * re-review of this task. Every test above this one, including the
    * deterministic one directly above, exercises the SAME-member race (the per-member-concurrency
    * check). None of them exercise the actual reason `reserveBudget` locks the single GLOBAL
    * `UsageBudget` row instead of a per-member row: making the cross-member GLOBAL-budget-SUM check
@@ -549,7 +549,7 @@ describe('reserveBudget', () => {
    * cross-member invariant.
    *
    * Verified empirically while writing this test (10 runs each way, not a single run extrapolated —
-   * see task-11-report.md for the exact commands and output):
+   * see commit 6220d7b for the exact commands and output):
    *   - GLOBAL lock's `SELECT ... FOR UPDATE` statement commented out entirely: 10/10 failures (both
    *     reservations succeeded, overspending the GLOBAL budget).
    *   - GLOBAL lock restored: 10/10 passes.
@@ -849,7 +849,8 @@ describe('reserveBudget', () => {
     // Settle A's generation out of RESERVED/RUNNING first. With it still RESERVED, userB's insert
     // below could violate EITHER the per-conversation partial index OR the @@unique(conversationId,
     // idempotencyKey) constraint (both would match), and WHICH one Postgres reports is not a
-    // documented guarantee (see task-11-report.md's "both-could-match" probe finding) — that would
+    // documented guarantee (probed empirically in commit 0cc2002, this module's original
+    // implementation) — that would
     // make this test's outcome nondeterministic. Cancelling A's generation first removes the
     // partial index as a possible match, leaving ONLY the @@unique constraint able to fire, so this
     // test deterministically exercises the userId-scoped defensive branch in the catch block, not
@@ -1183,8 +1184,8 @@ describe('settleGeneration', () => {
   });
 
   /**
-   * Regression test added during a fix pass to settleGeneration's statement ordering (see
-   * task-11-report.md's "Fix pass" section). Reordering the atomic double-settle claim
+   * Regression test added during a fix pass to settleGeneration's statement ordering (commit
+   * 2a901c8). Reordering the atomic double-settle claim
    * (`tx.usageReservation.updateMany({ where: { generationId, status: 'OPEN' }, ... })`) to run
    * before the periodMonth lookup, so it is genuinely the transaction's first statement, had a side
    * effect: for a generationId that doesn't exist AT ALL, the updateMany's WHERE clause also
@@ -1219,8 +1220,8 @@ describe('settleGeneration', () => {
    * (nonzero) reservedAmountMicros (no ModelPrice = conservative fallback) and BOTH would attempt a
    * UsageRecord insert — meaning the loser's rejection would come from the incidental
    * `UsageRecord.generationId` unique constraint instead of the double-settle guard this test is
-   * meant to exercise, and would pass identically with the guard deleted (caught via review before
-   * this test was trusted — see task-11-report.md's "Mutation 4" for the proof).
+   * meant to exercise, and would pass identically with the guard deleted (caught via mutation
+   * testing before this test was trusted — see commit 2a901c8 for the proof).
    */
   it('two concurrent settleGeneration calls (COMPLETED vs CANCELLED, CANCELLED side computing zero real cost) for the same generation: exactly one wins with GenerationAlreadySettledError, exactly one UsageRecord exists', async () => {
     const prisma = getTestPrisma();

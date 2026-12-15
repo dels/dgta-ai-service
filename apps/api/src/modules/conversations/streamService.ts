@@ -18,7 +18,7 @@ import { checkRateLimit } from '../usage/rateLimitService.js';
  * behavior — res.write/res.on('close')/backpressure — not something worth hiding).
  *
  * Deliberate design decisions this module makes that neither the brief nor earlier tasks fully
- * specified (see task-12-report.md for the full reasoning):
+ * specified:
  *
  * 1. `message.started`'s `messageId` (and every other SSE event's `messageId`) IS the
  *    `Generation.id` — reused directly as the assistant reply's message identifier. The
@@ -634,8 +634,8 @@ async function runGenerationStream(ctx: RunGenerationStreamParams): Promise<void
   // small JSON POST body, essentially immediately, long before the response is done — not only on
   // a real client disconnect). Registered here, before any write below, and released ONLY at the
   // very end of this function (after the final `res.end()`) — proven necessary by this module's
-  // own disconnect-handling test (stream.test.ts) and by mutation testing during Task 12 (see
-  // task-12-report.md): releasing it any earlier makes a disconnect landing in the settle/persist
+  // own disconnect-handling test (stream.test.ts) and by mutation testing during Task 12 (commit
+  // ab694fa): releasing it any earlier makes a disconnect landing in the settle/persist
   // window below invisible.
   const guard = guardSseConnection(req, res, controller);
 
@@ -719,7 +719,7 @@ async function runGenerationStream(ctx: RunGenerationStreamParams): Promise<void
     // THAT window (e.g. the client vanishes while we're still awaiting
     // `settleGeneration`/`prisma.message.create`) is still caught by `canWrite` below, instead of
     // this handler trying to write a final SSE frame to an already-dead socket. Caught by mutation
-    // testing while building Task 12 (see task-12-report.md): releasing the guard here instead of
+    // testing while building Task 12 (commit ab694fa): releasing the guard here instead of
     // at the very end made a `!res.writableEnded` regression in disconnect detection invisible to
     // every test in this file.
     clearInterval(heartbeat);

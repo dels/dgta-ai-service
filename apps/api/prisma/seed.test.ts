@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getTestPrisma, resetTestDb } from '../src/test/testPrisma.js';
 import { runSeed } from './seed.js';
 
-// Brief deviation (Task 3, documented in task-3-report.md): the brief's literal
+// Brief deviation (Task 3, commit 13b46a7): the brief's literal
 // seed.test.ts used `new PrismaClient()` against DATABASE_URL directly. Two
 // things make that unusable as written:
 //   1. Prisma 7 requires every PrismaClient to be constructed with a driver

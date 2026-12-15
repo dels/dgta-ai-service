@@ -20,8 +20,8 @@
 #       regenerates SESSION_SECRET
 #     - EOF (no input at all) falls back to defaults instead of crashing
 #     - input with no trailing newline on the final answer is accepted
-#       (both are regressions this script guards against - see
-#       task-2-report.md)
+#       (both are regressions this script guards against - fixed in
+#       commit 3518c90)
 #
 # EXIT STATUS
 #     0   all assertions passed

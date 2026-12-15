@@ -42,9 +42,9 @@ export interface SettleGenerationParams {
 /**
  * Postgres unique-constraint names a `Generation` insert can violate (Task 3's schema/migration).
  * `reserveBudget` must translate each to a DIFFERENT outcome — see the big comment above the
- * catch block in {@link reserveBudget} for the full reasoning, and task-11-report.md for the
- * empirical evidence (triggered both against the real test database) that these are in fact
- * distinguishable via the driver-adapter error's `meta`.
+ * catch block in {@link reserveBudget} for the full reasoning. Both constraints were confirmed
+ * distinguishable via the driver-adapter error's `meta` by triggering each against the real test
+ * database (commit 0cc2002, this module's original implementation).
  */
 const PARTIAL_INDEX_ACTIVE_PER_CONVERSATION = 'generation_one_active_per_conversation';
 const UNIQUE_CONVERSATION_IDEMPOTENCY_KEY = 'Generation_conversationId_idempotencyKey_key';
@@ -52,8 +52,8 @@ const UNIQUE_CONVERSATION_IDEMPOTENCY_KEY = 'Generation_conversationId_idempoten
 /**
  * Shape of `PrismaClientKnownRequestError.meta` for a P2002 raised through the `@prisma/adapter-pg`
  * driver adapter (Prisma 7.10.1) — confirmed empirically against the real test database for both
- * constraints above, not assumed from documentation (see task-11-report.md for the raw console
- * output this schema was derived from). Parsed with Zod instead of a chain of
+ * constraints above, not assumed from documentation (see commit 0cc2002's raw console output this
+ * schema was derived from). Parsed with Zod instead of a chain of
  * `as Record<string, unknown>` casts, consistent with this codebase's "validate, don't assume"
  * posture elsewhere (e.g. `@dgta/shared`'s SSE parser).
  */
@@ -320,13 +320,13 @@ export async function settleGeneration(
     // create a UsageRecord — e.g. both COMPLETED, or both charging a nonzero conservative amount; a
     // double-settle where neither attempt creates a UsageRecord at all, e.g. both CANCELLED with
     // zero actual usage, previously went through with no error at all — found via review,
-    // reproduced as a failing test first, see task-11-report.md).
+    // reproduced as a failing test first (commit 2a901c8).
     //
     // Running this claim before ANY other read (including the read below, which exists only to
     // recover `periodMonth`) is not cosmetic: a future change that read the reservation first and
     // used its `status` to decide whether to proceed would silently reintroduce the exact
-    // double-settle race this guard exists to prevent (fixed in a review pass — see
-    // task-11-report.md's "Fix pass" section for the earlier, wrong ordering this replaced).
+    // double-settle race this guard exists to prevent (fixed in commit 2a901c8, which reordered
+    // this claim ahead of an earlier, wrong ordering that read the reservation first).
     const claim = await tx.usageReservation.updateMany({
       where: { generationId: params.generationId, status: 'OPEN' },
       data: { status: 'RELEASED', releasedAt: now },
@@ -346,7 +346,8 @@ export async function settleGeneration(
       // on whether a settle attempt is allowed to proceed. findUniqueOrThrow throws Prisma's own
       // not-found error (P2025) when no such UsageReservation exists, preserving this function's
       // pre-reorder behavior for a nonexistent id (reproduced as a regression test first — see
-      // budgetService.test.ts and task-11-report.md's "Fix pass" section).
+      // budgetService.test.ts's "settling a generationId that does not exist at all..." test,
+      // added alongside this reordering in commit 2a901c8).
       await tx.usageReservation.findUniqueOrThrow({ where: { generationId: params.generationId } });
       throw new GenerationAlreadySettledError(params.generationId);
     }

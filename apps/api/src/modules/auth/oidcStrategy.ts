@@ -367,8 +367,9 @@ export class OidcStrategy implements AuthStrategy {
       // email match alone would be an account-takeover vector (anyone who
       // can get that address registered at the IdP could silently take
       // over the existing local account), so this fails closed instead of
-      // linking. See task-7-report.md's "account-linking" note: this is a
-      // deliberate open product decision, not an oversight.
+      // linking. This is a deliberate open product decision, not an oversight — tracked in
+      // docs/follow-ups.md ("OIDC email-collision account linking") pending a real
+      // account-linking flow in a later plan.
       if (isUniqueConstraintViolationOn(err, ['email'])) {
         this.logger.error(
           { emailHash: hashToken(email) },

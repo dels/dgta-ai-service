@@ -152,6 +152,7 @@ docker run -d --name "$api_container" --network "$network" --network-alias api \
     -e AUTH_MODE=magic-link \
     -e SMTP_HOST=localhost -e SMTP_PORT=1025 -e SMTP_FROM=no-reply@dgta.example \
     -e INITIAL_ADMIN_EMAIL=admin@dgta.example \
+    -e TRUSTED_PROXY_HOPS=3 \
     "dgta-api:$tag" >/dev/null
 
 docker run -d --name "$web_container" --network "$network" \

@@ -92,6 +92,21 @@ export function createApp(deps: {
 
   const app = express();
 
+  // Fixes docs/follow-ups.md's "`trust proxy` is not configured" entry.
+  // `env.trustedProxyHops` (env.ts) is the TOTAL number of reverse-proxy
+  // hops between the real client and this process — everything downstream
+  // that reads `req.ip` (rate limiting in modules/auth/rateLimit.ts, audit
+  // logging) depends on this being exactly right. Too few hops trusted
+  // collapses every member behind the proxy chain onto one shared
+  // rate-limit bucket (the bug this exists to fix); too many trusted lets
+  // a client's own forged X-Forwarded-For entries masquerade as trusted
+  // proxy hops. This guarantee holds ONLY if the outermost (public-facing)
+  // hop resets X-Forwarded-For to just its own address rather than
+  // appending to whatever the client sent — see env.ts's own comment on
+  // TRUSTED_PROXY_HOPS for the full chain-of-trust reasoning and why the
+  // correct number is the total hop count, not one less.
+  app.set('trust proxy', env.trustedProxyHops);
+
   // Task 13 revisited this now that apps/web's real Vite/Tailwind build
   // exists. Method (not a guess): built the real SPA (`vite build`), served
   // `dist/` with this exact CSP header (`vite preview`, see
@@ -207,7 +222,7 @@ export function createApp(deps: {
   app.use(express.json({ limit: '256kb' }));
   app.use(createHttpLogger(logger));
 
-  app.use('/health', createHealthRouter({ prisma }));
+  app.use('/health', createHealthRouter({ prisma, gitHash: env.gitHash }));
 
   // Mounted only under /api: sessionMiddleware does nothing (no DB call)
   // when no session cookie is present, but /health must stay reachable

@@ -76,61 +76,79 @@ and alert on.
 
 ## Phase 1 — App readiness changes
 
-These are prerequisites for the deploy mechanism's correctness and safety, not nice-to-haves:
+These are prerequisites for the deploy mechanism's correctness and safety, not nice-to-haves.
 
-### `trust proxy`
+**Revised after implementation** (2026-12-15): two of the four items originally planned here
+turned out to already exist, verified by reading the real code rather than assumed from the
+sibling projects' needs:
+- **Graceful shutdown + SSE drain already exists.** `apps/api/src/lib/gracefulShutdown.ts` +
+  `modules/conversations/streamService.ts`'s `GenerationRegistry.abortAll()`/`waitForIdle()` (Fix 4
+  of the final whole-branch review, `docs/decisions.md`) already abort every in-flight generation
+  and wait (bounded by a 10s timeout) for that abort to settle to the database before the process
+  exits on `SIGTERM`/`SIGINT`. This is a deliberate **abort-and-settle** design, not a
+  "let-it-finish" drain: an in-flight generation is cancelled immediately (the member sees
+  `message.cancelled`) rather than allowed to complete naturally — already documented as an
+  accepted trade-off in `docs/follow-ups.md`'s "Operational consequence of Fix 4" entry. Phase 2's
+  blue-green script does **not** need to poll an active-stream count before signaling the old
+  slot — it only needs `stop_grace_period` (compose) set comfortably above the existing 10s
+  `SHUTDOWN_TIMEOUT_MS`, so Docker's own SIGKILL fallback is never the normal path.
+- **`env.ts` fail-fast already exists** (a `Zod` schema that throws `EnvValidationError` on any
+  missing/invalid field, plus production-only cross-field refinements). No new work needed beyond
+  adding the two new fields below through the same mechanism.
 
-Set in `apps/api/src/app.ts` via `app.set('trust proxy', <N>)`, where `<N>` is the number of
-reverse-proxy hops between the real client and Express — i.e. how many entries at the *end* of an
-incoming `X-Forwarded-For` list to trust as proxy-added, so `req.ip` resolves to the first
-untrusted (client-supplied) entry. The request path in this design is: client → host nginx → `edge`
-→ `web`'s nginx (which reverse-proxies `/api/*` to `api`) → Express. That is **3** proxying hops
-before Express, not 2 — each of host nginx, `edge`, and `web`'s nginx appends/forwards its own
-`X-Forwarded-For` entry. The exact value must be set and verified against the real header chain
-produced by Phase 2's actual compose topology (not assumed from the sibling projects' shorter
-chain, which has no `web`-nginx-to-api hop of its own for api traffic the way this design does) —
-confirmed at plan/implementation time with an integration test that sends a forged leading
-`X-Forwarded-For` header and asserts `req.ip` is unaffected, plus a legitimate request through all
-real hops asserting `req.ip` is the true client IP. Getting this wrong fails one of two ways, both
-bad: too few trusted hops collapses every member's rate limit into one shared bucket (today's exact
-bug per `docs/follow-ups.md`); too many trusted hops lets a client spoof their own IP via
-`X-Forwarded-For` and bypass rate limiting entirely.
+What actually remained, and was implemented directly (see
+`docs/superpowers/plans/2026-12-15-phase-1-app-readiness.md`):
 
-### Revision exposure
+### `trust proxy` — IMPLEMENTED
 
-- `apps/api/src/modules/health/routes.ts`'s `/health/ready` response gains a `revision` field
-  (the baked `GIT_HASH`, read from an env var or baked file — exact mechanism decided at plan time).
-- `apps/web/public/version.json` (new, build-time generated): `{ "hash": "<GIT_HASH>" }`.
+`apps/api/src/config/env.ts` gained `TRUSTED_PROXY_HOPS` (coerced number, default `0`, required
+`>=1` in production), fed into `app.set('trust proxy', env.trustedProxyHops)` in `app.ts`. Verified
+**empirically**, not assumed, against Express's real `trust proxy` semantics (a throwaway Express
+server + raw `X-Forwarded-For` header, see the git history around 2026-12-15 for the exact
+commands): the value is the **total** number of reverse-proxy hops between the true client and
+Express — the direct TCP peer (here, `web`'s nginx) counts as the nearest trusted hop
+automatically, so it is hop-count, not hop-count-minus-one. This project's real chain (client →
+host nginx → `edge` → `web`'s nginx → Express) is **3** hops, confirmed via
+`apps/api/src/modules/auth/routes.test.ts`'s `"honors TRUSTED_PROXY_HOPS..."` test, which
+simulates the exact header shape that chain produces and asserts the correctly-resolved client IP
+gets its own independent rate-limit bucket. This guarantee holds **only if** the outermost
+(public-facing) host nginx hop resets `X-Forwarded-For` to just its own `$remote_addr` rather than
+appending to whatever the client sent — Phase 2's host-nginx-reference file must get this right
+(a client who pre-pads the header with forged entries can otherwise end up as the "trusted" client
+IP if the perimeter hop doesn't discard their input first).
+
+### Revision exposure — IMPLEMENTED
+
+- `apps/web/public/version.json` (build-time generated, `{"hash": "<GIT_HASH>"}`) was done as part
+  of Phase 0's `apps/web/Dockerfile`.
+- `apps/api/src/modules/health/routes.ts`'s `/health/live` **and** `/health/ready` responses both
+  gained a `revision` field (`env.gitHash`, itself sourced from the `GIT_HASH` env var — now a
+  field in `env.ts`, defaulting to `"unknown"` outside a real container build).
 - Both are what `bin/remote-deploy` polls in Phase 2 to confirm a newly-started slot is running the
   exact deployed commit before cutover, and what Prometheus scrapes in Phase 3 as
   `build_info{revision="..."}`.
 
-### Graceful shutdown + SSE drain
+### Graceful shutdown + SSE drain — ALREADY EXISTED, NO NEW WORK
 
-Neither sibling project has long-lived streaming responses, so neither needed this — this app
-does, and killing the old slot immediately after cutover (as both siblings currently do) would cut
-off in-flight AI replies mid-stream.
+Found while implementing this phase (not assumed from the sibling projects' needs, since neither
+has long-lived streaming responses): `apps/api/src/lib/gracefulShutdown.ts` +
+`modules/conversations/streamService.ts`'s `GenerationRegistry.abortAll()`/`waitForIdle()` (Fix 4
+of the final whole-branch review, `docs/decisions.md`) already handle this. On `SIGTERM`/`SIGINT`,
+every in-flight generation is **aborted immediately** (not allowed to finish naturally — the
+member sees `message.cancelled`) and the shutdown sequence awaits that abort settling to the
+database, bounded by a 10s timeout (`SHUTDOWN_TIMEOUT_MS`), before the process exits. This is a
+deliberate, already-documented trade-off (`docs/follow-ups.md`'s "Operational consequence of Fix
+4"), not a gap. **Consequence for Phase 2**: the blue-green script does not need to poll an
+active-stream count before signaling the old slot — it only needs to send `SIGTERM` and set
+compose's `stop_grace_period` comfortably above 10s (e.g. 15s), so Docker's own SIGKILL fallback
+is never the normal path.
 
-- On `SIGTERM`: stop accepting new connections/sessions, let existing SSE streams finish naturally,
-  bounded by a drain timeout (default proposed: 30s, configurable).
-- Expose an in-process "active stream count" the deploy script can poll externally (e.g. via a
-  `/health/ready` field or a dedicated endpoint) — `bin/remote-deploy`'s retire-old-slot step
-  polls this instead of sending SIGTERM and moving on immediately.
-- `stop_grace_period` in compose set comfortably above the drain timeout, so Docker's own SIGKILL
-  fallback is a true last resort, not the normal path.
-- Relationship to the existing `GenerationRegistry` in-process `Map`
-  (`docs/follow-ups.md`'s "Multi-instance SSE-cancel coordination" item): blue-green only ever runs
-  one active slot at a time for a given generation (the old slot is draining, not accepting new
-  work), so this known limitation is not made worse by this design — but the drain step must wait
-  for the *old* slot's own registry to empty, not the new slot's.
+### `env.ts` fail-fast — ALREADY EXISTED, NO NEW WORK
 
-### `env.ts` fail-fast
-
-Confirm `apps/api`'s env validation already throws on missing/invalid required config at process
-start (if it doesn't fully cover production-required vars like `SESSION_SECRET`, `DATABASE_URL`,
-mail config, add it). This turns a missing/misconfigured env var into a failed startup → failed
-health check → aborted deploy with a clear error, instead of a 500 discovered by a member in
-production.
+`apps/api`'s env validation (a Zod schema in `env.ts`) already throws `EnvValidationError` on any
+missing/invalid required config at process start, with production-only cross-field refinements.
+Confirmed by reading the file, not assumed. The two new fields this phase added
+(`TRUSTED_PROXY_HOPS`, `GIT_HASH`) go through this exact same mechanism.
 
 ## Phase 2 — Blue-green deploy mechanism
 

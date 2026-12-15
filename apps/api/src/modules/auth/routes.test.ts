@@ -199,6 +199,51 @@ describe('POST /api/auth/magic-link', () => {
     expect(tripped.status).toBe(429);
   });
 
+  it('honors TRUSTED_PROXY_HOPS when resolving the client IP for rate limiting: the real (leftmost) client IP is what gets limited, not the internal proxy hops appended after it', async () => {
+    // Simulates the real chain this app expects in production: the
+    // outermost (public-facing) host nginx hop resets X-Forwarded-For to
+    // just the true client IP (see
+    // infra/host-nginx-reference/dgta.location.conf.example's own comment,
+    // Phase 2), then each of the two remaining hops (edge, web's nginx)
+    // appends its own address — 3 total reverse-proxy hops between the
+    // true client and this process (host nginx + edge + web), matching
+    // TRUSTED_PROXY_HOPS=3 below. Verified empirically (not assumed) that
+    // Express's `trust proxy` counts the DIRECT TCP peer (here: the test
+    // harness's own connection, standing in for web's nginx) as the
+    // nearest trusted hop automatically, so the value equals the total
+    // hop count, not "hop count minus the nearest one".
+    const app = createApp({
+      env: testEnv({ TRUSTED_PROXY_HOPS: '3' }),
+      clock: new ManualClock(new Date('2026-01-01T00:00:00Z')),
+      prisma: getTestPrisma(),
+      mailer: fakeMailer(),
+    });
+    const xffFor = (clientIp: string) => `${clientIp}, 10.0.0.1, 10.0.0.2`;
+
+    for (let i = 0; i < MAGIC_LINK_RATE_LIMIT_MAX; i += 1) {
+      const res = await request(app)
+        .post('/api/auth/magic-link')
+        .set('X-Forwarded-For', xffFor('203.0.113.9'))
+        .send({ email: `trust-proxy-${i}@test.local` });
+      expect(res.status).toBe(202);
+    }
+    const tripped = await request(app)
+      .post('/api/auth/magic-link')
+      .set('X-Forwarded-For', xffFor('203.0.113.9'))
+      .send({ email: `trust-proxy-${MAGIC_LINK_RATE_LIMIT_MAX}@test.local` });
+    expect(tripped.status).toBe(429);
+
+    // A DIFFERENT true client IP, behind the exact same internal proxy
+    // hops, gets its own fresh bucket — proving the limiter keys off the
+    // resolved leftmost client address, not the raw header or the proxy
+    // addresses nearest the server.
+    const freshClient = await request(app)
+      .post('/api/auth/magic-link')
+      .set('X-Forwarded-For', xffFor('203.0.113.200'))
+      .send({ email: 'trust-proxy-fresh-client@test.local' });
+    expect(freshClient.status).toBe(202);
+  });
+
   it('writes an AuditLog row with a hashed (not raw) email and IP for every attempt, timestamped from the injected Clock', async () => {
     const app = appWith();
     await request(app).post('/api/auth/magic-link').send({ email: 'audited@test.local' });

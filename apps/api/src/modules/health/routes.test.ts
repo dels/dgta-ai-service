@@ -24,6 +24,26 @@ describe('health routes', () => {
     expect(res.status).toBe(200);
   });
 
+  it('GET /health/live and /health/ready both default revision to "unknown" when GIT_HASH is unset', async () => {
+    const app = createApp({ env: testEnv(), clock: new ManualClock(new Date()), prisma: fakePrisma() });
+    const live = await request(app).get('/health/live');
+    const ready = await request(app).get('/health/ready');
+    expect(live.body).toMatchObject({ revision: 'unknown' });
+    expect(ready.body).toMatchObject({ revision: 'unknown' });
+  });
+
+  it('GET /health/live and /health/ready both report the configured GIT_HASH as revision', async () => {
+    const app = createApp({
+      env: testEnv({ GIT_HASH: 'a1b2c3d4' }),
+      clock: new ManualClock(new Date()),
+      prisma: fakePrisma(),
+    });
+    const live = await request(app).get('/health/live');
+    const ready = await request(app).get('/health/ready');
+    expect(live.body).toMatchObject({ revision: 'a1b2c3d4' });
+    expect(ready.body).toMatchObject({ revision: 'a1b2c3d4' });
+  });
+
   it('GET /health/ready returns 503 with a problem-details body when the database is unreachable, without leaking the underlying error', async () => {
     const app = createApp({
       env: testEnv(),

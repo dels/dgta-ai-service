@@ -66,6 +66,53 @@ const envSchema = z
     // --- Bootstrap ---
     INITIAL_ADMIN_EMAIL: z.email(),
 
+    // --- Reverse proxy ---
+    // Number of reverse-proxy hops BETWEEN the true client and this process
+    // that each append their own address to X-Forwarded-For — fed straight
+    // into Express's `app.set('trust proxy', N)` (see app.ts). Defaults to 0
+    // (no proxy at all — correct for local dev, where the browser/Playwright
+    // talks to this process directly or through Vite's dev proxy, which
+    // doesn't touch X-Forwarded-For). Required to be explicit and >=1 in
+    // production (see the superRefine below): silently trusting 0 hops in
+    // front of a real reverse-proxy chain would resolve every request's
+    // `req.ip` to the proxy's own address, collapsing the magic-link rate
+    // limit (keyed on IP — see modules/auth/rateLimit.ts) into one shared
+    // bucket for the whole organization — the exact bug this field exists
+    // to prevent (docs/follow-ups.md's "`trust proxy` is not configured"
+    // entry).
+    //
+    // This is the TOTAL number of reverse-proxy hops between the true
+    // client and this process — in this project's real deployment
+    // (Phase 2), that's 3: host nginx (the public-facing perimeter) + edge
+    // + web's nginx (which reverse-proxies /api/* to this process — see
+    // apps/web/nginx.conf.template). Confirmed empirically (not assumed)
+    // against Express's actual `trust proxy` behavior: the DIRECT TCP peer
+    // (here, web's nginx) is counted as the nearest trusted hop
+    // automatically whenever this is >=1, so the value is the total hop
+    // count, not "hop count minus one for the direct connection" — see
+    // modules/auth/routes.test.ts's "honors TRUSTED_PROXY_HOPS..." test for
+    // the worked example this was verified against.
+    //
+    // This guarantee holds ONLY if the outermost (public-facing) hop
+    // RESETS X-Forwarded-For to just its own `$remote_addr` rather than
+    // appending to whatever a client sent — see
+    // infra/host-nginx-reference/dgta.location.conf.example's own comment on
+    // this (Phase 2) for why: without that reset, a client could prepend
+    // forged entries that this numeric trust count would still peel from
+    // the wrong end, making the "trusted" client IP attacker-controlled.
+    TRUSTED_PROXY_HOPS: z.coerce.number().int().min(0).default(0),
+
+    // --- Deploy metadata ---
+    // Baked into the production Docker images at build time (see
+    // apps/api/Dockerfile's GIT_HASH build arg) and surfaced on
+    // /health/live and /health/ready so a deploy can verify a newly-started
+    // instance is actually running the expected commit before cutting
+    // traffic over to it (see
+    // docs/superpowers/specs/2026-12-15-blue-green-deploy-and-monitoring-design.md's
+    // Phase 2). Not set at all outside a real container build (e.g. `pnpm
+    // dev`), hence the default rather than a hard requirement.
+    GIT_HASH: optionalString().default('unknown'),
+
     LOG_LEVEL: z
       .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace'])
       .default('info'),
@@ -124,6 +171,17 @@ const envSchema = z
         });
       }
     }
+
+    if (value.TRUSTED_PROXY_HOPS < 1) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TRUSTED_PROXY_HOPS'],
+        message:
+          'TRUSTED_PROXY_HOPS must be explicitly set to at least 1 in production (the number ' +
+          'of reverse-proxy hops in front of this process) — see env.ts for why trusting 0 ' +
+          'hops here is never correct in production',
+      });
+    }
   });
 
 /**
@@ -134,8 +192,9 @@ const envSchema = z
  * Throws {@link EnvValidationError} on any missing/invalid field, or on a
  * production-only cross-field rule violation (short/missing
  * `SESSION_SECRET`, `OPENAI_STORE` not `false`, an incomplete OIDC
- * configuration while `AUTH_MODE=oidc`, or an `OIDC_ISSUER` that isn't
- * `https://` while `AUTH_MODE=oidc`).
+ * configuration while `AUTH_MODE=oidc`, an `OIDC_ISSUER` that isn't
+ * `https://` while `AUTH_MODE=oidc`, or `TRUSTED_PROXY_HOPS` left at its
+ * default of 0).
  */
 export function loadEnv(rawEnv: NodeJS.ProcessEnv) {
   const result = envSchema.safeParse(rawEnv);
@@ -164,6 +223,8 @@ export function loadEnv(rawEnv: NodeJS.ProcessEnv) {
     smtpPassword: parsed.SMTP_PASSWORD,
     smtpFrom: parsed.SMTP_FROM,
     initialAdminEmail: parsed.INITIAL_ADMIN_EMAIL,
+    trustedProxyHops: parsed.TRUSTED_PROXY_HOPS,
+    gitHash: parsed.GIT_HASH,
     logLevel: parsed.LOG_LEVEL,
   };
 }

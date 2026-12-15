@@ -10,19 +10,28 @@ import { ProblemDetailsError } from '../../lib/errors.js';
  * `/health/ready` additionally proves the database is reachable, so an
  * orchestrator can hold traffic back from an instance that can't serve
  * requests yet (or anymore).
+ *
+ * Both responses include `revision` (the image's baked `GIT_HASH`, "unknown"
+ * outside a real container build — see env.ts) — this is what a blue-green
+ * deploy's cutover step polls to confirm a newly-started instance is
+ * actually running the exact commit it just built, before sending it live
+ * traffic (see
+ * docs/superpowers/specs/2026-12-15-blue-green-deploy-and-monitoring-design.md's
+ * Phase 2), and what Phase 3's Prometheus scrape later exposes as
+ * `build_info{revision=...}`.
  */
-export function createHealthRouter(deps: { prisma: PrismaClient }): Router {
+export function createHealthRouter(deps: { prisma: PrismaClient; gitHash: string }): Router {
   const router = Router();
 
   router.get('/live', (_req, res) => {
-    res.status(200).json({ status: 'ok' });
+    res.status(200).json({ status: 'ok', revision: deps.gitHash });
   });
 
   router.get('/ready', (req, res, next) => {
     deps.prisma
       .$queryRaw`SELECT 1`
       .then(() => {
-        res.status(200).json({ status: 'ok' });
+        res.status(200).json({ status: 'ok', revision: deps.gitHash });
       })
       .catch((error: unknown) => {
         // Log the real cause server-side (connection refused, auth failure,

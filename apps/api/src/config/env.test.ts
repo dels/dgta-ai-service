@@ -47,8 +47,36 @@ describe('loadEnv', () => {
       NODE_ENV: 'production',
       APP_URL: 'https://ki.dgta.example',
       SESSION_SECRET: 'b'.repeat(64),
+      TRUSTED_PROXY_HOPS: '2',
     });
     expect(env.nodeEnv).toBe('production');
+  });
+
+  it('defaults TRUSTED_PROXY_HOPS to 0 and GIT_HASH to "unknown" when unset', () => {
+    const env = loadEnv(baseEnv);
+    expect(env.trustedProxyHops).toBe(0);
+    expect(env.gitHash).toBe('unknown');
+  });
+
+  it('coerces TRUSTED_PROXY_HOPS and exposes GIT_HASH verbatim when set', () => {
+    const env = loadEnv({ ...baseEnv, TRUSTED_PROXY_HOPS: '3', GIT_HASH: 'abc123' });
+    expect(env.trustedProxyHops).toBe(3);
+    expect(env.gitHash).toBe('abc123');
+  });
+
+  it('rejects TRUSTED_PROXY_HOPS left at its default of 0 in production', () => {
+    expect(() =>
+      loadEnv({
+        ...baseEnv,
+        NODE_ENV: 'production',
+        APP_URL: 'https://ki.dgta.example',
+        SESSION_SECRET: 'b'.repeat(64),
+      }),
+    ).toThrow(EnvValidationError);
+  });
+
+  it('rejects a negative TRUSTED_PROXY_HOPS', () => {
+    expect(() => loadEnv({ ...baseEnv, TRUSTED_PROXY_HOPS: '-1' })).toThrow(EnvValidationError);
   });
 
   it('rejects an invalid APP_URL', () => {
@@ -87,6 +115,7 @@ describe('loadEnv', () => {
       OIDC_ISSUER: 'https://idp.dgta.example',
       OIDC_CLIENT_ID: 'client-id',
       OIDC_CLIENT_SECRET: 'client-secret',
+      TRUSTED_PROXY_HOPS: '2',
     });
     expect(env.authMode).toBe('oidc');
   });

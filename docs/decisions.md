@@ -1,0 +1,61 @@
+# Architecture decisions
+
+This file records decisions made during Plan 1 (Foundation & Vertical Slice) whose reasoning
+would otherwise only live in this worktree's gitignored `.superpowers/sdd/` process directory
+(task reports, the progress ledger) — which disappears once the worktree is cleaned up. Code
+comments that used to cite those files now cite this document, a `docs/follow-ups.md` entry, or a
+specific commit SHA (`git log`/`git show <sha>`, which stays resolvable in history forever)
+instead.
+
+## Repository layout
+
+- The repo root is `dgta-ai-service` (not a nested `dgta-ai-assistant/`), matching the actual git
+  repository name rather than the development brief's own nominal name.
+- Prisma is pinned to the last stable major release at the time (7.x) instead of the
+  `latest`-tagged release candidate the plan document's nominal version implied.
+- No `dotenv` dependency: Node 26 loads `.env` natively via `process.loadEnvFile`, called
+  explicitly from each entrypoint that needs the repo-root `.env`
+  (`apps/api/prisma.config.ts`, `apps/api/prisma/seed.ts`, `apps/api/src/server.ts`) rather than
+  via a `--env-file` CLI flag. That flag resolves relative to the process's cwd, which for a
+  `pnpm --filter` script is the package directory, not the repo root where `.env` actually lives —
+  confirmed during Task 4 that the flag form hard-fails rather than silently falling through.
+- No Redis: all shared state (sessions, rate limits, budgets, generation reservations) lives in
+  Postgres, per the Global Constraints. Nothing in this plan needs a second stateful service.
+- `compose.yaml`'s Postgres image is pinned to `postgres:19-alpine` rather than the plan
+  document's nominal `17` — 19 was the current-stable major at the time Task 2 was implemented;
+  the `-alpine` minor/patch tag is left floating, as the plan directs.
+- Neither the `postgres` nor `mailpit` service in `compose.yaml` sets a fixed `container_name:`.
+  This repo's own development happens in git worktrees (see the `using-git-worktrees` skill), and
+  Compose derives its project name from the compose file's containing directory by default —
+  different for every worktree. A fixed `container_name` would collide the moment two worktrees
+  both bring this stack up, which is exactly the collision CLAUDE.md's "random port and container
+  name" rule exists to prevent. Letting Compose auto-name containers
+  (`<project>-postgres-1`, etc.) achieves that without needing true per-run randomization.
+  `bin/dev-up` polls by service name (`docker compose ps --format ... postgres`), never by a
+  hardcoded container name, so it is unaffected by this.
+
+## CSRF: hand-rolled, not the `csurf` package
+
+CSRF protection (`apps/api/src/lib/csrf.ts`, `apps/api/src/middleware/csrfProtection.ts`) is a
+hand-rolled HMAC-based synchronizer-token scheme, not the `csurf` npm package. `csurf` has been
+unmaintained and deprecated by its own authors for an extended period, with known advisories
+against its default (and only well-documented) cookie-based mode, and no active maintenance to
+address them. This app's auth model already has a server-side session row with a random
+`csrfSecret` generated once at session creation — deriving an HMAC of that secret per response and
+comparing it against a client-echoed `X-CSRF-Token` header is a small amount of code with no third
+dependency, fully reviewable, and avoids relying on an abandoned package for a security-critical
+check. See `apps/api/src/lib/csrf.ts`'s own doc comment for the token derivation details.
+
+## OIDC `email_verified`: fail closed on absent, not just on `false`
+
+`apps/api/src/modules/auth/oidcStrategy.ts` rejects an OIDC login unless the `email_verified`
+claim (OIDC Core 1.0 §5.1) is present and exactly `true` — including when the claim is absent
+entirely, not only when it is explicitly `false`. This is a judgment call, not an obvious
+reading of the spec: some real identity providers never set this claim at all, rather than ever
+setting it `false`, so treating "absent" as "verified" is a defensible alternate reading. This
+project's CLAUDE.md rule — "do not replace a missing security decision with an insecure default"
+— tips the balance toward fail-closed here: accepting an absent claim as verified would silently
+reopen the exact account-confusion path (an attacker registering an unverified address at the IdP
+before the real owner ever logs in) this check exists to close. The practical cost is that this
+app cannot (yet) integrate with an IdP that omits `email_verified` entirely; closing that gap
+needs its own explicit configuration decision, tracked in `docs/follow-ups.md`.

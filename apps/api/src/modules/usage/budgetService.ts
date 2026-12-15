@@ -52,8 +52,8 @@ const UNIQUE_CONVERSATION_IDEMPOTENCY_KEY = 'Generation_conversationId_idempoten
 /**
  * Shape of `PrismaClientKnownRequestError.meta` for a P2002 raised through the `@prisma/adapter-pg`
  * driver adapter (Prisma 7.10.1) — confirmed empirically against the real test database for both
- * constraints above, not assumed from documentation (see commit 0cc2002's raw console output this
- * schema was derived from). Parsed with Zod instead of a chain of
+ * constraints above, not assumed from documentation, at the time this module was first written
+ * (commit 0cc2002). Parsed with Zod instead of a chain of
  * `as Record<string, unknown>` casts, consistent with this codebase's "validate, don't assume"
  * posture elsewhere (e.g. `@dgta/shared`'s SSE parser).
  */

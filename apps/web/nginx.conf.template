@@ -52,6 +52,20 @@ server {
         # ones.
     }
 
+    location /metrics {
+        # Reached the exact same way /api/* is — through this same slot's
+        # own api container — never published on its own port. Phase 3's
+        # monitoring host scrapes this path (ultimately via edge, which
+        # proxies everything under / to whichever web slot is active — see
+        # infra/edge/default.conf.template), never a path the public
+        # internet can reach: host nginx (infra/host-nginx-reference/) only
+        # ever forwards `/`, and that reference config does not include
+        # this path.
+        set $api_upstream "${API_UPSTREAM_HOST}";
+        proxy_pass http://$api_upstream:3000;
+        proxy_http_version 1.1;
+    }
+
     location / {
         try_files $uri /index.html;
 

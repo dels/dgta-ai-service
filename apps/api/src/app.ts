@@ -21,6 +21,8 @@ import { SessionService } from './modules/auth/sessionService.js';
 import { createConversationsRouter } from './modules/conversations/routes.js';
 import { createGenerationRegistry, type GenerationRegistry } from './modules/conversations/streamService.js';
 import { createHealthRouter } from './modules/health/routes.js';
+import { createMetrics } from './lib/metrics.js';
+import { createMetricsRouter } from './modules/metrics/routes.js';
 
 /**
  * Builds the Express app without calling `listen()` — this is the thing
@@ -71,6 +73,7 @@ export function createApp(deps: {
   const aiProvider = deps.aiProvider ?? createAIProvider(env);
   const generationRegistry = deps.generationRegistry ?? createGenerationRegistry();
   const logger = createLogger(env);
+  const metrics = createMetrics({ gitHash: env.gitHash, generationRegistry });
 
   if (env.authMode === 'oidc' && !deps.oidcStrategy) {
     throw new Error(
@@ -221,8 +224,10 @@ export function createApp(deps: {
   app.use(cookieParser());
   app.use(express.json({ limit: '256kb' }));
   app.use(createHttpLogger(logger));
+  app.use(metrics.requestTimingMiddleware);
 
   app.use('/health', createHealthRouter({ prisma, gitHash: env.gitHash, generationRegistry }));
+  app.use('/metrics', createMetricsRouter({ metrics }));
 
   // Mounted only under /api: sessionMiddleware does nothing (no DB call)
   // when no session cookie is present, but /health must stay reachable

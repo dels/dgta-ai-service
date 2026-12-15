@@ -215,5 +215,14 @@ if [ "$proxy_status" = "502" ] || [ "$proxy_status" = "504" ] || [ -z "$proxy_st
     exit 1
 fi
 
+metrics_body=$(docker exec "$web_container" wget -qO- http://127.0.0.1:8080/metrics)
+case "$metrics_body" in
+    *"build_info{revision=\"$git_hash\"} 1"*) ;;
+    *)
+        echo "build-images: web's /metrics proxy did not return the expected build_info revision." >&2
+        exit 1
+        ;;
+esac
+
 echo ""
 echo "All checks passed: dgta-api:$tag and dgta-web:$tag (GIT_HASH=$git_hash)"

@@ -41,6 +41,23 @@ server {
     }
 }
 
+# A SEPARATE listener, deliberately not just another `location` on the
+# server block above: compose.production.yaml binds THIS port to
+# METRICS_LISTEN_IP (the monitoring host's WireGuard tunnel address in a
+# real deployment — see Phase 3's design), while the server block above
+# stays bound to APP_LISTEN_IP (127.0.0.1 — host nginx, same machine).
+# Scraping metrics must never require opening the main app-traffic port to
+# the monitoring host's network, and vice versa.
+server {
+    listen 9091;
+
+    location /metrics {
+        set $upstream "${ACTIVE_APP_UPSTREAM}";
+        proxy_pass http://$upstream:8080/metrics;
+        proxy_http_version 1.1;
+    }
+}
+
 # Plain-text marker, read back by bin/deploy-remote's discover_active_slot()
 # via `docker exec ... grep '^# ACTIVE_UPSTREAM: '` — the ONLY way the
 # currently-active slot is discovered on every deploy after the first. Not

@@ -162,6 +162,12 @@ git commit -q -m "deploy-remote.test.sh: throwaway commit (reset by cleanup)"
 PLANTED_COMMIT=1
 
 request_log=$(mktemp "${TMPDIR:-/tmp}/dgta-deploy-remote-test-requests.XXXXXX")
+# The marker file MUST exist before the loop subshell is backgrounded, not
+# after — `touch` after `&` races the subshell's own first `[ -f ... ]`
+# check, which can lose that race and exit before ever looping (found via
+# a real run: the loop recorded zero requests even though the deploy
+# itself succeeded).
+touch "$request_log.active"
 (
     while [ -f "$request_log.active" ]; do
         code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$LIVE_URL" 2>/dev/null || echo "000")
@@ -170,7 +176,6 @@ request_log=$(mktemp "${TMPDIR:-/tmp}/dgta-deploy-remote-test-requests.XXXXXX")
     done
 ) &
 loader_pid=$!
-touch "$request_log.active"
 
 deploy || { rm -f "$request_log.active"; wait "$loader_pid" 2>/dev/null; fail "second deploy failed"; }
 

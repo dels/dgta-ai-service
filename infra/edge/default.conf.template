@@ -1,0 +1,53 @@
+# Edge's ONLY rendering mechanism is bin/deploy-remote's own `docker exec ...
+# envsubst ... && nginx -s reload` (see that script) — NEVER this image's
+# own entrypoint-driven envsubst-on-templates. This file is mounted at
+# /etc/nginx/templates-source/default.conf.template (deliberately OUTSIDE
+# /etc/nginx/templates/, the image's default NGINX_ENVSUBST_TEMPLATE_DIR):
+# if it were inside that directory, every container start/restart would
+# re-render /etc/nginx/conf.d from THIS template + whatever ACTIVE_APP_UPSTREAM
+# happens to be baked into the container's own environment at that moment —
+# which goes stale the instant a real cutover (docker exec, no recreate)
+# points this at a different upstream, and any later restart (reboot,
+# OOM-kill, a plain `docker restart edge`) would silently revert to that
+# stale value and crash-loop on a retired slot. The named volume at
+# /etc/nginx/conf.d (compose.production.yaml) is the ONLY durable record of
+# which slot is active — a restarted edge reuses that volume's content
+# unchanged, never re-rendering from this template on its own.
+resolver 127.0.0.11 valid=10s;
+
+server {
+    listen 9030;
+
+    location / {
+        # `set` + a variable (not a bare hostname literal) in proxy_pass
+        # forces nginx to re-resolve this hostname on every request via the
+        # `resolver` above (bounded by valid=10s) instead of once at
+        # config-load time — without this, a web-<slot> container that
+        # restarts (not recreates) between deploys and gets a new internal
+        # IP would 502 every request until edge itself was recreated.
+        set $upstream "${ACTIVE_APP_UPSTREAM}";
+        proxy_pass http://$upstream:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # This app streams AI replies over SSE through this exact path —
+        # see apps/web/nginx.conf.template's matching comment.
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        proxy_set_header Connection "";
+        gzip off;
+    }
+}
+
+# Plain-text marker, read back by bin/deploy-remote's discover_active_slot()
+# via `docker exec ... grep '^# ACTIVE_UPSTREAM: '` — the ONLY way the
+# currently-active slot is discovered on every deploy after the first. Not
+# an nginx directive; purely a comment line this file's own renders can
+# grep for. MUST start at column 0 (no leading whitespace) — that exact
+# anchor is what discover_active_slot() greps for; an indented copy of this
+# line (nginx itself doesn't care either way) would silently break that
+# discovery. Deliberately placed OUTSIDE the `server {}` block so moving it
+# here for this reason reads as obviously deliberate, not misplaced.
+# ACTIVE_UPSTREAM: ${ACTIVE_APP_UPSTREAM}

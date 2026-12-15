@@ -1,0 +1,343 @@
+# Production compose file for dgta-ai-service. NOT used directly by a
+# plain `docker compose up` for `api`/`web` — bin/deploy-remote starts each
+# blue/green slot via `docker compose run --name <name>-blue|-green ...`
+# instead (see that script), which is why `api`/`web` below set no fixed
+# `container_name:`. `edge`/`postgres`/`backup` ARE started normally via
+# `docker compose up -d` and DO set one — required, not defaulted, so two
+# environments (or two unrelated projects) sharing a host can never collide
+# on a bare name like "edge".
+#
+# Resource limits (deploy.resources below) are conservative STARTING
+# POINTS, not load-tested capacity numbers for ~2000 members — revisit
+# once real traffic/load-testing data exists.
+name: ${COMPOSE_PROJECT:-dgta-ai-service}
+
+networks:
+  dgta-net:
+    driver: bridge
+
+volumes:
+  dgta_ai_service_postgres_data:
+  edge-conf-d:
+
+services:
+  api:
+    image: ${API_CONTAINER_NAME:-dgta-api}:${DEPLOY_TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      args:
+        GIT_HASH: ${GIT_HASH:-unknown}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      APP_URL: ${APP_URL:?set APP_URL in .env.<env>}
+      # Built from POSTGRES_PASSWORD (below), not a separately-set
+      # DATABASE_URL — a single source of truth for the DB password can't
+      # drift out of sync with what postgres itself was started with
+      # (unlike having both set independently in .env.<env>).
+      DATABASE_URL: postgres://dgta:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.<env>}@postgres:5432/dgta_ai_service
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in .env.<env> (openssl rand -hex 32, must be >=64 chars)}
+      AI_PROVIDER: ${AI_PROVIDER:?set AI_PROVIDER in .env.<env> (mock or openai)}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      OPENAI_STORE: ${OPENAI_STORE:-false}
+      AUTH_MODE: ${AUTH_MODE:?set AUTH_MODE in .env.<env> (magic-link or oidc)}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      SMTP_HOST: ${SMTP_HOST:?set SMTP_HOST in .env.<env>}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:?set SMTP_FROM in .env.<env>}
+      INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:?set INITIAL_ADMIN_EMAIL in .env.<env>}
+      # 3 in this project's real topology (host nginx + edge + web's nginx)
+      # — see apps/api/src/config/env.ts's own TRUSTED_PROXY_HOPS comment.
+      # Still an explicit .env.<env> value, not hardcoded here, so a future
+      # topology change (another hop added/removed) is a config change, not
+      # a code change.
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:?set TRUSTED_PROXY_HOPS in .env.<env> (3 for this real topology)}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    networks: [dgta-net]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # No disk writes at runtime (uploads are in-memory, no temp files) —
+    # confirmed via `docker run --read-only --tmpfs /tmp` against the real
+    # image before this was written (see this phase's plan doc).
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    # Comfortably above gracefulShutdown.ts's own SHUTDOWN_TIMEOUT_MS
+    # (10s) — Docker's SIGKILL fallback should never be the normal path.
+    # bin/deploy-remote additionally polls activeGenerations and only
+    # stops a slot once it's already drained (or a longer bound passes),
+    # so in practice this grace period is a last-resort safety margin,
+    # not the primary drain mechanism.
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/health/ready',r=>{process.exit(r.statusCode===200?0:1)}).on('error',()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 512M
+          pids: 100
+        reservations:
+          memory: 128M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  web:
+    image: ${WEB_CONTAINER_NAME:-dgta-web}:${DEPLOY_TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        GIT_HASH: ${GIT_HASH:-unknown}
+    restart: unless-stopped
+    environment:
+      API_UPSTREAM_HOST: ${API_UPSTREAM_HOST:-api}
+    networks: [dgta-net]
+    user: "101:101"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      # The templated nginx.conf.template requires the base image's own
+      # envsubst-on-templates entrypoint to WRITE the rendered config here
+      # at every container start (unlike `edge`, this container's
+      # rendering IS the normal entrypoint-driven kind — see
+      # apps/web/nginx.conf.template's own comment). A bare tmpfs mount
+      # defaults to mode 775 owned by root, which the non-root nginx user
+      # (uid 101) can't write to — narrowed to exactly uid/gid 101, mode
+      # 0700. Same fix dominik-elsbroek.de's own compose documents hitting
+      # for the identical reason; verified against the real image here too
+      # before writing this, not copied blind.
+      - /etc/nginx/conf.d:uid=101,gid=101,mode=0700
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/version.json"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 128M
+          pids: 50
+        reservations:
+          memory: 32M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Always-on edge reverse proxy — the ONLY service publishing a host
+  # port. Proxies to whichever slot of `web` (bin/deploy-remote names them
+  # <WEB_CONTAINER_NAME>-blue / <WEB_CONTAINER_NAME>-green) is currently
+  # active. See docs/superpowers/plans/2026-12-15-phase-2-blue-green-deploy.md.
+  edge:
+    image: nginxinc/nginx-unprivileged:1.29-alpine
+    container_name: ${EDGE_CONTAINER_NAME:?set EDGE_CONTAINER_NAME in .env.<env> — no bare default, to avoid colliding with a sibling project's/environment's own edge container on a shared host}
+    restart: unless-stopped
+    ports:
+      - "${APP_LISTEN_IP:-127.0.0.1}:${APP_PORT:-9030}:9030"
+    volumes:
+      # Named volume, not a bind mount: the SOLE durable record of which
+      # slot is active. bin/deploy-remote always writes the real rendered
+      # config here directly via `docker exec` on every cutover (first-time
+      # included) — never via the image's own entrypoint-driven
+      # envsubst-on-start, deliberately bypassed below.
+      - edge-conf-d:/etc/nginx/conf.d
+      # Mounted OUTSIDE /etc/nginx/templates/ (the image's default
+      # NGINX_ENVSUBST_TEMPLATE_DIR) on purpose — see
+      # infra/edge/default.conf.template's own comment for why.
+      #
+      # DIRECTORY mount, not a single-file mount: a single-file bind mount
+      # is inode-pinned — `git pull` rewrites a changed file via
+      # unlink+create (a new inode), and a single-file mount keeps serving
+      # the OLD, now-unlinked inode's content forever after, even across
+      # `nginx -s reload`. A directory mount re-resolves the name on every
+      # lookup, so a template edit takes effect on the next cutover like
+      # any other change. (Same lesson intern.logenhelfer.de's own compose
+      # documents learning the hard way.)
+      - ./infra/edge:/etc/nginx/templates-source:ro
+    environment:
+      # Only matters for a manual `docker compose up -d edge` outside the
+      # deploy script — bin/deploy-remote always passes ACTIVE_APP_UPSTREAM
+      # explicitly to its own `docker exec` render, so this default never
+      # actually resolves anything in a real deploy.
+      ACTIVE_APP_UPSTREAM: ${ACTIVE_APP_UPSTREAM:-dgta-web}
+    networks: [dgta-net]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # /etc/nginx/conf.d is NOT in tmpfs here (unlike `web`'s own fix below)
+    # — it's the named `edge-conf-d` VOLUME instead (see `volumes:` above),
+    # which is independently writable regardless of this `read_only: true`
+    # on the container's root filesystem, and (unlike tmpfs) persists
+    # across a restart — the whole point of this mechanism.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 64M
+          # nginx's default `worker_processes auto` spawns one worker per
+          # HOST core, not scaled to the cpus limit above — `docker exec`
+          # (including the healthcheck below, and every cutover render)
+          # needs a few spare pids to fork into the container; too little
+          # headroom makes every exec fail. 128 gives headroom on any host
+          # core count this is likely to run on (same number, and same
+          # reasoning, dominik-elsbroek.de's own compose documents finding
+          # necessary in production).
+          pids: 128
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9030/version.json"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  postgres:
+    # Current-stable major at execution time (2026-12-13, see
+    # docs/decisions.md) — matches this project's dev compose.yaml exactly.
+    # backup's own image MUST stay on this same major (pg_dump refuses to
+    # run against a server from a newer major) — see infra/Dockerfile.backup.
+    image: postgres:19-alpine
+    container_name: ${POSTGRES_CONTAINER_NAME:?set POSTGRES_CONTAINER_NAME in .env.<env> — same collision-avoidance reasoning as EDGE_CONTAINER_NAME above}
+    environment:
+      POSTGRES_USER: dgta
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.<env>}
+      POSTGRES_DB: dgta_ai_service
+    volumes:
+      # PostgreSQL 18+ moved PGDATA to a version-specific subdirectory and
+      # changed the declared VOLUME to /var/lib/postgresql (not .../data)
+      # so `pg_upgrade --link` can work across majors — matches this
+      # project's dev compose.yaml exactly; do NOT "fix" this back to
+      # .../data, that silently falls back to an anonymous volume and
+      # loses data on recreate.
+      - dgta_ai_service_postgres_data:/var/lib/postgresql
+    networks: [dgta-net]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 1024M
+          pids: 200
+        reservations:
+          memory: 256M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dgta -d dgta_ai_service"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  backup:
+    build:
+      context: .
+      dockerfile: infra/Dockerfile.backup
+    container_name: ${BACKUP_CONTAINER_NAME:?set BACKUP_CONTAINER_NAME in .env.<env> — same collision-avoidance reasoning as EDGE_CONTAINER_NAME above}
+    entrypoint: ["sh", "-c"]
+    # Re-anchors to BACKUP_HOUR every iteration (not a fixed 86400s sleep
+    # from container start) so backups always land off-peak regardless of
+    # when the container was last restarted/deployed, and self-correct any
+    # drift. Same pattern dominik-elsbroek.de's own compose documents.
+    command: ["while true; do while [ \"$(date +%H)\" != \"$${BACKUP_HOUR:-02}\" ]; do sleep 600; done; backup.sh; sleep 3600; done"]
+    healthcheck:
+      # Passes once a .sql.gz newer than 25h exists — catches a silent
+      # pg_dump failure, not just "the process is alive".
+      test: ["CMD-SHELL", "find /backups -name 'backup_*.sql.gz' -mmin -1500 | grep -q ."]
+      interval: 1h
+      timeout: 30s
+      retries: 1
+      start_period: 3m
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.<env>}
+      BACKUP_HOUR: ${BACKUP_HOUR:-02}
+    volumes:
+      - ./backups:/backups
+    networks: [dgta-net]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    # root so it can write to the host bind-mount regardless of the
+    # deploying user's uid; cap_drop: ALL removes all dangerous
+    # capabilities regardless.
+    user: "0:0"
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+          pids: 20
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

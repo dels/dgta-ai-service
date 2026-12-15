@@ -1,0 +1,89 @@
+#!/bin/sh
+# check-env-completeness - asserts every variable documented in
+# .env.prod.example actually reaches compose.production.yaml's `api`
+# service `environment:` block (or appears on this script's own narrow
+# allowlist of deploy-only vars api itself never reads).
+#
+# Exists because Compose's `--env-file` only feeds `${VAR}` substitution
+# *inside the compose file itself* - it does NOT inject a .env.<env>'s
+# vars into a container directly. A var present in .env.prod.example (and
+# so in every real .env.<env>) but missing from api's `environment:` block
+# never reaches the running container no matter how correct .env.<env>
+# is - a real incident in a sibling project's history (see this repo's
+# design spec, Phase 2 section) that this check exists to make impossible
+# to repeat silently here.
+#
+# USAGE
+#     bin/check-env-completeness
+#     bin/check-env-completeness --help
+#
+# EXIT STATUS
+#     0   every .env.prod.example key reaches api's environment: block
+#     1   at least one key is missing (lists all of them)
+
+set -eu
+
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
+
+print_help() {
+    cat <<'EOF'
+check-env-completeness - every .env.prod.example key must reach api's
+environment: block in compose.production.yaml
+
+USAGE
+    bin/check-env-completeness
+    bin/check-env-completeness --help
+
+EXIT STATUS
+    0   every key reaches api's environment: block (or is allowlisted)
+    1   at least one key is missing (lists all of them)
+EOF
+}
+
+for arg in "$@"; do
+    if [ "$arg" = "-h" ] || [ "$arg" = "--help" ]; then
+        print_help
+        exit 0
+    fi
+done
+
+env_example="$repo_root/.env.prod.example"
+compose_file="$repo_root/compose.production.yaml"
+
+[ -f "$env_example" ] || { echo "check-env-completeness: $env_example not found." >&2; exit 1; }
+[ -f "$compose_file" ] || { echo "check-env-completeness: $compose_file not found." >&2; exit 1; }
+
+# Deploy-orchestration-only vars: read by bin/deploy/bin/deploy-remote
+# themselves (container naming, SSH target, host port), never by the api
+# process at runtime, so they are correctly absent from api's
+# environment: block.
+ALLOWLIST="DEPLOY_HOST DEPLOY_USER DEPLOY_PATH DEPLOY_SSH_PORT COMPOSE_PROJECT API_CONTAINER_NAME WEB_CONTAINER_NAME EDGE_CONTAINER_NAME POSTGRES_CONTAINER_NAME BACKUP_CONTAINER_NAME APP_PORT APP_LISTEN_IP POSTGRES_PASSWORD BACKUP_HOUR"
+# POSTGRES_PASSWORD IS read by api (via DATABASE_URL, built from it inline
+# in compose - see that file's own comment) but never appears as its own
+# key in api's environment: block, so it's allowlisted here too rather
+# than producing a false positive.
+
+keys_file=$(mktemp "${TMPDIR:-/tmp}/dgta-check-env-completeness.XXXXXX")
+trap 'rm -f "$keys_file"' EXIT INT TERM
+awk -F= '/^[A-Z_]+=/{print $1}' "$env_example" > "$keys_file"
+
+missing=""
+while IFS= read -r key; do
+    case " $ALLOWLIST " in
+        *" $key "*) continue ;;
+    esac
+    if ! awk '/^  api:/{f=1} f && /^  [a-z]/ && !/^  api:/{f=0} f' "$compose_file" | grep -q "$key"; then
+        missing="$missing $key"
+    fi
+done < "$keys_file"
+
+if [ -n "$missing" ]; then
+    echo "check-env-completeness: the following .env.prod.example keys never reach api's environment: block in compose.production.yaml:" >&2
+    for key in $missing; do
+        echo "  - $key" >&2
+    done
+    exit 1
+fi
+
+echo "check-env-completeness: every .env.prod.example key reaches api's environment: block (or is allowlisted)."

@@ -7,6 +7,21 @@
 # matching api container by name (e.g. `api-blue`), not whatever the bare
 # "api" compose service name currently resolves to mid-deploy — see
 # apps/web/Dockerfile's default and Phase 2's deploy script.
+#
+# 127.0.0.11 is Docker's embedded DNS server on any user-defined bridge
+# network (what compose creates by default) — using it via `resolver`,
+# combined with putting the upstream host in a `set` variable rather than
+# a bare literal in `proxy_pass`, forces nginx to re-resolve
+# API_UPSTREAM_HOST on every request (bounded by `valid=10s`) instead of
+# once at config-load time. Without this, if the api container is ever
+# restarted (not recreated — e.g. a host reboot, an OOM-kill, `docker
+# restart`) and comes back with a different internal IP, this proxy would
+# keep sending requests to the old, now-dead IP and 502 every request
+# until this container was itself recreated — found via this exact class
+# of bug in intern.logenhelfer.de's own history (see its edge service's
+# comments).
+resolver 127.0.0.11 valid=10s;
+
 server {
     listen 8080;
     server_name _;
@@ -15,21 +30,49 @@ server {
     index index.html;
 
     location /api/ {
-        proxy_pass http://${API_UPSTREAM_HOST}:3000;
+        set $api_upstream "${API_UPSTREAM_HOST}";
+        proxy_pass http://$api_upstream:3000;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         # This app streams AI replies over SSE through this exact path
-        # (browser -> this proxy -> api) — buffering or a short read
-        # timeout here would both break streaming and have nginx silently
-        # cut a long-lived reply short.
+        # (browser -> this proxy -> api) — any one of these settings being
+        # wrong both breaks streaming and lets nginx silently cut a
+        # long-lived reply short or buffer it into one delayed burst.
         proxy_buffering off;
         proxy_read_timeout 300s;
+        proxy_set_header Connection "";
+        gzip off;
+        # Security headers are NOT added here: api's own Helmet middleware
+        # (apps/api/src/app.ts) already sets them on every response this
+        # proxy forwards unchanged. Adding them again here would emit
+        # duplicate, potentially conflicting headers on top of api's real
+        # ones.
     }
 
     location / {
         try_files $uri /index.html;
+
+        # Copied verbatim from apps/api/src/app.ts's real Helmet
+        # configuration (captured directly from a running instance, not
+        # retyped from memory — see
+        # docs/superpowers/plans/2026-12-15-phase-2-blue-green-deploy.md
+        # for how) — this is Phase 0's known, tracked gap
+        # ("apps/web/nginx.conf.template does not set a
+        # Content-Security-Policy header") finally closed: nothing served
+        # `index.html` with any security headers at all before this.
+        # `always` ensures these are sent on error responses too (e.g. a
+        # 404 from `try_files`), matching Helmet's own unconditional
+        # behavior.
+        add_header Content-Security-Policy "default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'self';script-src-attr 'none';style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' 'sha256-StEaX+se6YS7pqjzrzMIA0KaX9zF/8zAhvQXZAe5epY=' 'sha256-vGQdhYJbTuF+M8iCn1IZCHpdkiICocWHDq4qnQF4Rjw=' 'sha256-nzTgYzXYDNe6BAHiiI7NNlfK8n/auuOAhh2t92YvuXo=';upgrade-insecure-requests;connect-src 'self'" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header X-DNS-Prefetch-Control "off" always;
+        add_header Cross-Origin-Opener-Policy "same-origin" always;
+        add_header Cross-Origin-Resource-Policy "same-origin" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     }
 }

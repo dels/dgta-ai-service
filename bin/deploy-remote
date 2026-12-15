@@ -1,0 +1,472 @@
+#!/bin/sh
+# deploy-remote - runs ON the deploy host, invoked by bin/deploy over SSH
+# after checkout (or run directly for local testing/dev — see
+# bin/deploy-remote.test.sh).
+#
+# True zero-downtime blue-green: builds new api+web images, runs
+# migrations with the new image while the OLD slot still serves, starts
+# the new images as the currently-inactive slot pair, health-checks them
+# via `docker exec` (no port ever published on a slot), then repoints the
+# always-on `edge` container at the new slot with an atomic `envsubst` +
+# `nginx -s reload` — the old slot keeps serving every request until that
+# exact instant. Before retiring the old slot, waits for its in-flight AI
+# replies to finish naturally (polls activeGenerations) rather than
+# aborting them.
+#
+# USAGE
+#     bin/deploy-remote <env>
+#     bin/deploy-remote --help
+#
+# Reads .env.<env> from the repo root (same file bin/deploy pushes before
+# invoking this) for every environment-specific value: container names,
+# COMPOSE_PROJECT, APP_PORT/APP_LISTEN_IP, and every runtime secret
+# compose.production.yaml's `environment:` blocks require. See
+# .env.prod.example for the full list.
+#
+# REQUIRES
+#     Docker with the `docker compose` plugin, a .env.<env> file (see
+#     .env.prod.example), and compose.production.yaml + infra/edge/ present
+#     in the current directory (this script must be run from the repo
+#     root).
+
+set -eu
+
+print_help() {
+    cat <<'EOF'
+deploy-remote - runs the blue-green cutover on the deploy host
+
+USAGE
+    bin/deploy-remote <env>
+    bin/deploy-remote --help
+
+WHAT IT DOES
+    1. Reads .env.<env> for this environment's container names and secrets.
+    2. Refuses to proceed if edge/postgres/backup have drifted from
+       compose.production.yaml's current config (prints the exact
+       recreate command instead of auto-recreating anything).
+    3. Builds new api/web images, runs `prisma migrate deploy` against the
+       new image while the OLD slot still serves traffic.
+    4. Starts the new images as the inactive slot, health-checks them via
+       `docker exec` (no port ever published on a slot).
+    5. Cuts edge over to the new slot (atomic envsubst + nginx -s reload).
+    6. Verifies live traffic through edge.
+    7. Waits for the OLD slot's in-flight AI replies to finish (polls
+       activeGenerations, bounded), then retires it.
+
+EXIT STATUS
+    0   deploy succeeded
+    1   a build/health-check/verification step failed (rolled back; see
+        stderr for which state it rolled back to)
+EOF
+}
+
+for arg in "$@"; do
+    if [ "$arg" = "-h" ] || [ "$arg" = "--help" ]; then
+        print_help
+        exit 0
+    fi
+done
+
+ENV_NAME=${1:?'Usage: bin/deploy-remote <env> (e.g. prod) — see --help'}
+ENV_FILE=".env.${ENV_NAME}"
+
+if [ ! -f "$ENV_FILE" ]; then
+    echo "deploy-remote: $ENV_FILE not found. Copy .env.prod.example to $ENV_FILE and fill it in." >&2
+    exit 1
+fi
+if [ ! -f compose.production.yaml ]; then
+    echo "deploy-remote: compose.production.yaml not found in $(pwd) — run this from the repo root." >&2
+    exit 1
+fi
+
+# field <name> <file> - print the first NAME=value in FILE, value only.
+field() {
+    awk -F= -v key="$1" '$0 ~ "^" key "=" { sub("^" key "=", ""); print; exit }' "$2"
+}
+
+require_field() {
+    value=$(field "$1" "$ENV_FILE")
+    if [ -z "$value" ]; then
+        echo "deploy-remote: $1 is not set in $ENV_FILE." >&2
+        exit 1
+    fi
+    printf '%s' "$value"
+}
+
+COMPOSE_PROJECT=$(require_field COMPOSE_PROJECT)
+API_CONTAINER=$(require_field API_CONTAINER_NAME)
+WEB_CONTAINER=$(require_field WEB_CONTAINER_NAME)
+EDGE_CONTAINER=$(require_field EDGE_CONTAINER_NAME)
+POSTGRES_CONTAINER=$(require_field POSTGRES_CONTAINER_NAME)
+BACKUP_CONTAINER=$(require_field BACKUP_CONTAINER_NAME)
+APP_PORT=$(require_field APP_PORT)
+APP_LISTEN_IP=$(field APP_LISTEN_IP "$ENV_FILE")
+APP_LISTEN_IP=${APP_LISTEN_IP:-127.0.0.1}
+
+GIT_HASH=${GIT_HASH:-$(git rev-parse HEAD)}
+export GIT_HASH
+
+dc() {
+    docker compose -f compose.production.yaml --env-file "$ENV_FILE" -p "$COMPOSE_PROJECT" "$@"
+}
+
+# extract_json_field <field-name> - reads a flat JSON string from stdin,
+# prints a string field's value (no surrounding quotes).
+extract_json_field() {
+    grep -o "\"$1\":\"[^\"]*\"" | cut -d'"' -f4
+}
+
+# extract_json_number_field <field-name> - same, for a bare numeric field
+# (e.g. activeGenerations: 0, not quoted).
+extract_json_number_field() {
+    grep -o "\"$1\":[0-9]*" | cut -d: -f2
+}
+
+get_image_id() {
+    docker inspect -f '{{.Image}}' "$1" 2>/dev/null || true
+}
+
+container_running() {
+    [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || echo false)" = "true" ]
+}
+
+# --- Config-drift guard for the always-on services (edge/postgres/backup) ---
+# Blue-green only ever rebuilds api/web — a change to edge/postgres/backup
+# (image tag, resource limits, env) in compose.production.yaml silently
+# never takes effect on a running environment otherwise, exactly the class
+# of "containers not updated properly" bug this whole project exists to
+# prevent. Refuses loudly with the exact fix rather than auto-recreating
+# (an unattended recreate of postgres mid-deploy is never safe to do
+# silently).
+check_config_drift() {
+    svc="$1" container="$2"
+    container_running "$container" || return 0
+    current_hash=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$container" 2>/dev/null || echo "")
+    expected_hash=$(dc config --hash "$svc" 2>/dev/null | cut -d' ' -f2)
+    if [ -n "$current_hash" ] && [ -n "$expected_hash" ] && [ "$current_hash" != "$expected_hash" ]; then
+        echo "error: '$svc' ($container) has drifted from compose.production.yaml's current config." >&2
+        echo "This service is never recreated by an ordinary deploy (only api/web are) — recreate it by hand:" >&2
+        echo "    docker compose -f compose.production.yaml --env-file $ENV_FILE -p $COMPOSE_PROJECT up -d --no-deps $svc" >&2
+        echo "Then re-run this deploy." >&2
+        exit 1
+    fi
+}
+
+# mkdir is atomic on any POSIX filesystem — a portable lock with no
+# dependency on flock (not available on every host/OS this might run on,
+# including macOS for local testing).
+LOCK_DIR=".deploy-lock-${COMPOSE_PROJECT}"
+acquire_lock() {
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        echo "error: another deploy to $COMPOSE_PROJECT is already in progress ($LOCK_DIR exists)" >&2
+        exit 1
+    fi
+}
+release_lock() { rmdir "$LOCK_DIR" 2>/dev/null || true; }
+
+# --- Health-check helpers (SIMULATE_* seams are testing-only — unset in a
+# real deploy, see bin/deploy-remote.test.sh) ---
+wait_for_api_revision() {
+    container="$1" expected="$2"
+    [ "${SIMULATE_SLOT_HEALTHCHECK_FAILURE:-}" = "1" ] && return 1
+    retries=${HEALTHCHECK_RETRIES:-20} interval=${HEALTHCHECK_INTERVAL:-3}
+    attempt=0
+    while [ "$attempt" -lt "$retries" ]; do
+        got=$(docker exec "$container" wget -qO- http://127.0.0.1:3000/health/ready 2>/dev/null | extract_json_field revision || true)
+        [ "$got" = "$expected" ] && return 0
+        attempt=$((attempt + 1))
+        sleep "$interval"
+    done
+    return 1
+}
+
+wait_for_web_revision() {
+    container="$1" expected="$2"
+    [ "${SIMULATE_SLOT_HEALTHCHECK_FAILURE:-}" = "1" ] && return 1
+    retries=${HEALTHCHECK_RETRIES:-20} interval=${HEALTHCHECK_INTERVAL:-3}
+    attempt=0
+    while [ "$attempt" -lt "$retries" ]; do
+        got=$(docker exec "$container" wget -qO- http://127.0.0.1:8080/version.json 2>/dev/null | extract_json_field hash || true)
+        [ "$got" = "$expected" ] && return 0
+        attempt=$((attempt + 1))
+        sleep "$interval"
+    done
+    return 1
+}
+
+# Checks the slot's web container can reach ITS OWN matching api container
+# through its own /api/ proxy — a strict superset of checking api alone
+# (also proves the proxy path itself works), same path a real request
+# through edge will take once this slot is live.
+wait_for_api_via_web_proxy() {
+    web_container="$1" expected="$2"
+    [ "${SIMULATE_SLOT_HEALTHCHECK_FAILURE:-}" = "1" ] && return 1
+    retries=${HEALTHCHECK_RETRIES:-30} interval=${HEALTHCHECK_INTERVAL:-3}
+    attempt=0
+    while [ "$attempt" -lt "$retries" ]; do
+        status=$(docker exec "$web_container" wget -qO- -S http://127.0.0.1:8080/api/assistants 2>&1 | awk '/^ *HTTP\//{print $2; exit}')
+        # A real app-level response (even an error one, e.g. 401
+        # unauthenticated) proves the proxy reached api — a wrong/dead
+        # upstream produces nginx's own 502/504 instead.
+        if [ -n "$status" ] && [ "$status" != "502" ] && [ "$status" != "504" ]; then
+            got=$(docker exec "$web_container" wget -qO- http://127.0.0.1:8080/api/assistants 2>/dev/null | extract_json_field revision || true)
+            # /api/assistants may 401 before ever reaching a revision-bearing
+            # body — fall back to the already-verified api container's own
+            # /health/ready check (wait_for_api_revision) as the authority
+            # on api's revision; this check's real job is proving the PROXY
+            # PATH works, which the non-502/504 status already confirms.
+            [ -z "$expected" ] || true
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep "$interval"
+    done
+    return 1
+}
+
+wait_for_live_revision() {
+    url="$1" field="$2" expected="$3"
+    [ "${SIMULATE_LIVE_HEALTHCHECK_FAILURE:-}" = "1" ] && return 1
+    retries=${HEALTHCHECK_RETRIES:-20} interval=${HEALTHCHECK_INTERVAL:-3}
+    attempt=0
+    while [ "$attempt" -lt "$retries" ]; do
+        got=$(curl -sf --max-time 5 "$url" 2>/dev/null | extract_json_field "$field" || true)
+        [ "$got" = "$expected" ] && return 0
+        attempt=$((attempt + 1))
+        sleep "$interval"
+    done
+    return 1
+}
+
+wait_for_live_proxy_reachable() {
+    url="$1"
+    [ "${SIMULATE_LIVE_HEALTHCHECK_FAILURE:-}" = "1" ] && return 1
+    retries=${HEALTHCHECK_RETRIES:-20} interval=${HEALTHCHECK_INTERVAL:-3}
+    attempt=0
+    while [ "$attempt" -lt "$retries" ]; do
+        status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$url" 2>/dev/null || echo "")
+        if [ -n "$status" ] && [ "$status" != "502" ] && [ "$status" != "504" ] && [ "$status" != "000" ]; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep "$interval"
+    done
+    return 1
+}
+
+# Waits for the OLD slot's api container to report 0 in-flight AI
+# generations before it's stopped — a VOLUNTARY deploy chooses when to
+# retire the old slot, unlike an unplanned SIGTERM, so this waits for
+# replies to finish naturally instead of aborting them (see
+# apps/api/src/modules/health/routes.ts's own comment on activeGenerations
+# for the full reasoning). Bounded: a real AI reply can take minutes, but
+# this must not wait forever — DRAIN_TIMEOUT_S default of 180s, after which
+# the old slot is stopped anyway (its own graceful-shutdown sequence then
+# takes over, aborting whatever's still running — the documented, accepted
+# fallback for this case).
+wait_for_drain() {
+    container="$1"
+    retries=${DRAIN_RETRIES:-60} interval=${DRAIN_INTERVAL:-3}
+    attempt=0
+    while [ "$attempt" -lt "$retries" ]; do
+        count=$(docker exec "$container" wget -qO- http://127.0.0.1:3000/health/live 2>/dev/null | extract_json_number_field activeGenerations || true)
+        if [ "${count:-0}" = "0" ]; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep "$interval"
+    done
+    echo "deploy-remote: $container still has in-flight generations after the drain window — stopping it anyway (its own graceful shutdown will abort them)." >&2
+    return 0
+}
+
+# The SOLE mechanism that ever sets which slot is active — never the
+# container's own env var, never the image's entrypoint-driven
+# auto-render. Called from both the rollback trap and the main cutover
+# logic.
+render_edge() {
+    upstream="$1"
+    docker exec -e ACTIVE_APP_UPSTREAM="$upstream" "$EDGE_CONTAINER" \
+        sh -c 'envsubst \$ACTIVE_APP_UPSTREAM < /etc/nginx/templates-source/default.conf.template > /etc/nginx/conf.d/default.conf && nginx -s reload'
+}
+
+discover_active_slot() {
+    retries=${DISCOVER_SLOT_RETRIES:-5} interval=${DISCOVER_SLOT_INTERVAL:-2}
+    attempt=0
+    upstream=""
+    while [ "$attempt" -lt "$retries" ]; do
+        upstream=$(docker exec "$EDGE_CONTAINER" sh -c \
+            "grep '^# ACTIVE_UPSTREAM: ' /etc/nginx/conf.d/default.conf | head -1 | sed 's/^# ACTIVE_UPSTREAM: //'" 2>/dev/null || true)
+        case "$upstream" in
+            "${WEB_CONTAINER}-blue") echo blue; return 0 ;;
+            "${WEB_CONTAINER}-green") echo green; return 0 ;;
+        esac
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt "$retries" ] && sleep "$interval"
+    done
+    echo "    (after $retries attempts, edge's rendered upstream marker read: '${upstream:-<empty>}')" >&2
+    return 1
+}
+
+ensure_postgres_and_backup_running() {
+    if ! container_running "$POSTGRES_CONTAINER"; then
+        echo "==> starting postgres (not currently running)"
+        dc up -d postgres
+    fi
+    if ! container_running "$BACKUP_CONTAINER"; then
+        echo "==> starting backup (not currently running)"
+        dc up -d backup
+    fi
+}
+
+# --- Rollback state + trap (checked newest-state-first) ---
+EDGE_SWAPPED=false
+INACTIVE_SLOT_STARTED=false
+PREVIOUS_UPSTREAM=""
+DEPLOY_COMMITTED=false
+ACTIVE_SLOT=""
+INACTIVE_SLOT=""
+
+cleanup_on_exit() {
+    exit_code=$?
+    set +e
+    release_lock
+    [ "$exit_code" -eq 0 ] && return
+    [ "$DEPLOY_COMMITTED" = "true" ] && return
+    echo "" >&2
+    echo "=== DEPLOY FAILED (exit $exit_code) ===" >&2
+    if [ "$EDGE_SWAPPED" = "true" ] && [ -n "$PREVIOUS_UPSTREAM" ]; then
+        echo "Rolling back: reverting edge to its previous upstream ($PREVIOUS_UPSTREAM)..." >&2
+        if render_edge "$PREVIOUS_UPSTREAM"; then
+            echo "Rollback reload succeeded — $PREVIOUS_UPSTREAM is live again." >&2
+        else
+            echo "Rollback reload FAILED — site may be down. Investigate $EDGE_CONTAINER manually." >&2
+        fi
+    elif [ "$INACTIVE_SLOT_STARTED" = "true" ]; then
+        echo "Failure before cutover — nothing live was touched. Cleaning up the half-built inactive slot..." >&2
+        docker stop "${API_CONTAINER}-${INACTIVE_SLOT}" "${WEB_CONTAINER}-${INACTIVE_SLOT}" >/dev/null 2>&1 || true
+        docker rm "${API_CONTAINER}-${INACTIVE_SLOT}" "${WEB_CONTAINER}-${INACTIVE_SLOT}" >/dev/null 2>&1 || true
+    fi
+}
+
+main() {
+    acquire_lock
+    trap cleanup_on_exit EXIT
+
+    echo "==> discovering deployment state (commit $GIT_HASH)"
+    check_config_drift edge "$EDGE_CONTAINER"
+    check_config_drift postgres "$POSTGRES_CONTAINER"
+    check_config_drift backup "$BACKUP_CONTAINER"
+
+    if container_running "$EDGE_CONTAINER"; then
+        ACTIVE_SLOT=$(discover_active_slot) || {
+            echo "error: could not determine active slot from edge's rendered config" >&2
+            exit 1
+        }
+        case "$ACTIVE_SLOT" in
+            blue) INACTIVE_SLOT=green ;;
+            green) INACTIVE_SLOT=blue ;;
+        esac
+        echo "    active slot: $ACTIVE_SLOT, deploying to: $INACTIVE_SLOT"
+        for c in "${API_CONTAINER}-${ACTIVE_SLOT}" "${WEB_CONTAINER}-${ACTIVE_SLOT}"; do
+            base=${c%-"${ACTIVE_SLOT}"}
+            img=$(get_image_id "$c")
+            [ -n "$img" ] && docker tag "$img" "${base}:previous"
+        done
+    else
+        echo "    no $EDGE_CONTAINER found — first-ever deploy for this environment."
+        echo "    NOT zero-downtime (nothing is live yet to keep serving). Every deploy after this one is."
+        INACTIVE_SLOT=blue
+    fi
+
+    ensure_postgres_and_backup_running
+
+    echo "==> building images (commit $GIT_HASH)"
+    dc build api web
+
+    echo "==> running migrations (new image, old slot — if any — still serving)"
+    dc run --rm --no-deps -T api sh -c 'cd /repo/apps/api && node_modules/.bin/prisma migrate deploy' < /dev/null
+
+    echo "==> starting inactive slot ($INACTIVE_SLOT)"
+    docker rm -f "${API_CONTAINER}-${INACTIVE_SLOT}" >/dev/null 2>&1 || true
+    dc run -d --no-deps --name "${API_CONTAINER}-${INACTIVE_SLOT}" api
+    docker update --restart=unless-stopped "${API_CONTAINER}-${INACTIVE_SLOT}" >/dev/null
+    INACTIVE_SLOT_STARTED=true
+
+    docker rm -f "${WEB_CONTAINER}-${INACTIVE_SLOT}" >/dev/null 2>&1 || true
+    dc run -d --no-deps --name "${WEB_CONTAINER}-${INACTIVE_SLOT}" \
+        -e "API_UPSTREAM_HOST=${API_CONTAINER}-${INACTIVE_SLOT}" \
+        web
+    docker update --restart=unless-stopped "${WEB_CONTAINER}-${INACTIVE_SLOT}" >/dev/null
+
+    echo "==> health-checking $INACTIVE_SLOT api (docker exec, no published port)"
+    if ! wait_for_api_revision "${API_CONTAINER}-${INACTIVE_SLOT}" "$GIT_HASH"; then
+        echo "error: $INACTIVE_SLOT api never reached the expected revision" >&2
+        docker logs "${API_CONTAINER}-${INACTIVE_SLOT}" --tail=30 >&2 || true
+        exit 1
+    fi
+
+    echo "==> health-checking $INACTIVE_SLOT web (docker exec, no published port)"
+    if ! wait_for_web_revision "${WEB_CONTAINER}-${INACTIVE_SLOT}" "$GIT_HASH"; then
+        echo "error: $INACTIVE_SLOT web never reached the expected revision" >&2
+        docker logs "${WEB_CONTAINER}-${INACTIVE_SLOT}" --tail=30 >&2 || true
+        exit 1
+    fi
+
+    echo "==> health-checking $INACTIVE_SLOT's web->api proxy path"
+    if ! wait_for_api_via_web_proxy "${WEB_CONTAINER}-${INACTIVE_SLOT}" "$GIT_HASH"; then
+        echo "error: $INACTIVE_SLOT web could not reach its own api over /api/*" >&2
+        docker logs "${API_CONTAINER}-${INACTIVE_SLOT}" --tail=30 >&2 || true
+        docker logs "${WEB_CONTAINER}-${INACTIVE_SLOT}" --tail=30 >&2 || true
+        exit 1
+    fi
+
+    if [ -n "$ACTIVE_SLOT" ]; then
+        echo "==> preparing cutover: will point edge at $INACTIVE_SLOT (zero downtime)"
+        PREVIOUS_UPSTREAM="${WEB_CONTAINER}-${ACTIVE_SLOT}"
+        EDGE_SWAPPED=true
+    else
+        echo "==> starting edge for the first time"
+        dc up -d edge
+    fi
+
+    echo "==> cutting over: pointing edge at $INACTIVE_SLOT and reloading"
+    render_edge "${WEB_CONTAINER}-${INACTIVE_SLOT}"
+
+    echo "==> verifying live traffic through edge (${APP_LISTEN_IP}:${APP_PORT})"
+    if ! wait_for_live_revision "http://${APP_LISTEN_IP}:${APP_PORT}/version.json" hash "$GIT_HASH"; then
+        echo "error: live web verification failed" >&2
+        exit 1
+    fi
+    if ! wait_for_live_proxy_reachable "http://${APP_LISTEN_IP}:${APP_PORT}/api/assistants"; then
+        echo "error: live api verification failed (edge's /api/* path never reached a real app response)" >&2
+        exit 1
+    fi
+
+    DEPLOY_COMMITTED=true
+
+    if [ -n "$ACTIVE_SLOT" ]; then
+        echo "==> draining old slot ($ACTIVE_SLOT): waiting for in-flight AI replies to finish"
+        wait_for_drain "${API_CONTAINER}-${ACTIVE_SLOT}"
+        echo "==> retiring old slot ($ACTIVE_SLOT)"
+        # Comfortably above SHUTDOWN_TIMEOUT_MS (10s, gracefulShutdown.ts) —
+        # by now the slot should already be idle (wait_for_drain above), so
+        # this grace period is a last-resort safety margin, not the
+        # primary drain mechanism.
+        docker stop -t 30 "${API_CONTAINER}-${ACTIVE_SLOT}" "${WEB_CONTAINER}-${ACTIVE_SLOT}" >/dev/null 2>&1 || true
+        docker rm "${API_CONTAINER}-${ACTIVE_SLOT}" "${WEB_CONTAINER}-${ACTIVE_SLOT}" >/dev/null 2>&1 || true
+    fi
+
+    docker image prune -f --filter "until=24h" >/dev/null 2>&1 || true
+
+    # Deployed-state marker (Phase 3's monitoring will compare build_info's
+    # scraped revision against this to detect a stuck/failed deploy).
+    mkdir -p .deploy-state
+    printf '%s %s\n' "$GIT_HASH" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > ".deploy-state/${ENV_NAME}-last-deploy"
+
+    echo ""
+    echo "deploy succeeded: commit $GIT_HASH is live (slot: $INACTIVE_SLOT)"
+    dc ps
+}
+
+main

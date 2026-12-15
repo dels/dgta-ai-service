@@ -5,6 +5,11 @@ build/
 *.tsbuildinfo
 .env
 .env.local
+# Per-environment deploy configs (bin/deploy, Phase 2) — real secrets,
+# never committed. Their .example templates ARE committed (see
+# .env.prod.example).
+.env.*
+!.env.*.example
 compose.override.yaml
 *.log
 coverage/

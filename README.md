@@ -104,6 +104,37 @@ bin/build-images --help
 
 This is the first of four planned deployment phases (containerize → app readiness → blue-green
 deploy → monitoring) — see
-`docs/superpowers/specs/2026-12-15-blue-green-deploy-and-monitoring-design.md` for the full design
-and `docs/superpowers/plans/2026-12-15-phase-0-containerization.md` for this phase's plan. There is
-no production `compose.yaml`/deploy script yet — that's Phase 2's job.
+`docs/superpowers/specs/2026-12-15-blue-green-deploy-and-monitoring-design.md` for the full design,
+and `docs/superpowers/plans/` for each phase's own plan doc.
+
+## Deploying to production
+
+`compose.production.yaml` + `bin/deploy`/`bin/deploy-remote` implement true zero-downtime
+blue-green deploys: `bin/deploy` runs locally (tests, pushes `.env.<env>` to the host, SSHes in),
+`bin/deploy-remote` runs on the deploy host and does the actual build/health-check/cutover.
+
+```sh
+cp .env.prod.example .env.prod   # fill in every value — see that file's own comments
+bin/deploy prod                  # or: bin/deploy prod <branch> [--omit-tests] [--auto-push]
+bin/deploy --help
+bin/deploy-remote --help
+```
+
+Host nginx (TLS termination on the shared host this deploys onto) is wired by hand, once, from
+`infra/host-nginx-reference/dgta.location.conf.example` — never automated, since host nginx is
+shared infrastructure for other projects on the same host.
+
+`bin/check-env-completeness` (part of `pnpm test:scripts`) asserts every `.env.prod.example` key
+actually reaches `api`'s `environment:` block in `compose.production.yaml` — the exact class of bug
+("a var is in `.env.<env>` but Compose never passes it into the container") that caused a real
+incident in a sibling project's history.
+
+`bin/deploy-remote.test.sh` is a scripted integration test suite for the blue-green mechanism
+itself (first deploy, a cutover under live load with a zero-downtime assertion, a forced
+health-check failure's rollback, and always-on-service config-drift detection), run against real
+local Docker. It is **not** part of `pnpm test:scripts` (it builds real images and takes real
+time) — run it explicitly: `bin/deploy-remote.test.sh`.
+
+See `docs/superpowers/plans/2026-12-15-phase-2-blue-green-deploy.md` for the full design reasoning,
+every gotcha found while building this, and — important — exactly which parts have been executed
+and verified versus written/reasoned-through but not yet run end-to-end.

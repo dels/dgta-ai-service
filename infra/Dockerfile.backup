@@ -1,0 +1,6 @@
+# Same major version as compose.production.yaml's `postgres` service
+# (currently 19) — pg_dump refuses to run against a server from a newer
+# major, so these two images must be bumped together, never independently.
+FROM postgres:19-alpine
+COPY infra/backup.sh /usr/local/bin/backup.sh
+RUN chmod +x /usr/local/bin/backup.sh

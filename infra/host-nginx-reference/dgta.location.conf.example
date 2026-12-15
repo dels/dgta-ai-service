@@ -1,0 +1,64 @@
+# ============================================================================
+# REFERENCE ONLY. This file is NEVER read, templated, or applied by any
+# script in this repo — no bin/deploy step, no docker-entrypoint, nothing.
+# It exists purely so a human has something checked-in to copy from, onto
+# the existing shared host's TLS-terminating nginx (the host this project
+# deploys onto already runs a sibling project's own host nginx + cert
+# issuance — reused here, not duplicated).
+#
+# To use it: copy the relevant directives below by hand into a NEW
+# `server { ... }` block for this project's public hostname in
+# /etc/nginx/sites-available/<host> on that shared host (listen/
+# server_name/TLS directives are NOT reproduced here — they already exist
+# for the sibling project's own server blocks and follow whatever
+# convention that host already uses). Then, still on that host:
+#
+#     nginx -t && systemctl reload nginx
+#
+# ...run BY A HUMAN, never by an automated script. Host nginx is shared
+# infrastructure for other projects on the same host — never edited or
+# reloaded as part of this project's own deploy.
+#
+# Placeholders to fill in before pasting:
+#   <APP_PORT>  - this environment's APP_PORT value from its .env.<env> on
+#                 the deploy host (edge's published host port — see
+#                 compose.production.yaml's `edge` service).
+# ============================================================================
+
+    location / {
+        # Functionally identical to the X-Forwarded-For/X-Real-IP/Host set
+        # apps/web/nginx.conf.template's own proxy block uses.
+        # apps/api/src/config/env.ts's TRUSTED_PROXY_HOPS (currently 3)
+        # assumes EXACTLY this host nginx hop plus edge plus web's nginx —
+        # don't drop any of these four headers, or add/remove a proxy hop,
+        # without also updating that value. A client-forged leading
+        # X-Forwarded-For entry is harmless as long as the trusted-hop
+        # count stays exact (see env.ts's own comment) — this hop does NOT
+        # need to reset/strip the client's own X-Forwarded-For value, only
+        # append via $proxy_add_x_forwarded_for like every other hop.
+        proxy_pass http://127.0.0.1:<APP_PORT>;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # This app streams AI replies over SSE through this exact path
+        # (browser -> THIS host nginx -> edge -> web -> api) — this is the
+        # OUTERMOST hop that long-lived stream passes through. Any one of
+        # these being wrong (or absent) silently buffers/cuts a reply short
+        # on real production traffic even though every inner hop
+        # (apps/web/nginx.conf.template, infra/edge/default.conf.template)
+        # already gets this right — test this specific hop's config with a
+        # real SSE request through the full public path before trusting
+        # the inner hops' own correctness to be enough.
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        proxy_set_header Connection "";
+
+        # nginx's own unconfigured default (1m) is well under what this app
+        # might ever need to accept — no file uploads exist in this app
+        # today, so this is a defensive ceiling, not a tuned limit for a
+        # real feature.
+        client_max_body_size 1m;
+    }

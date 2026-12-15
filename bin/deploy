@@ -1,0 +1,194 @@
+#!/bin/sh
+# deploy - deploys dgta-ai-service to a named environment (e.g. prod).
+#
+# Runs locally. Validates a clean working tree, pushes unpushed commits,
+# runs the test suite (locally — NEVER on the production host itself: with
+# ~2000 concurrent members, the prod host's CPU/memory should never be
+# shared with a test run), pushes .env.<env> to the deploy host, then hands
+# off over SSH to bin/deploy-remote, which does the actual blue-green
+# cutover there.
+#
+# USAGE
+#     bin/deploy <env> [branch] [--omit-tests] [--auto-push]
+#     bin/deploy --help
+#
+# OPTIONS
+#     -h, --help       Show this help and exit.
+#     --omit-tests     Skip running the local test suite before deploying.
+#     --auto-push      Push unpushed commits without prompting.
+#
+# EXAMPLE
+#     bin/deploy prod
+#     bin/deploy prod my-feature-branch --auto-push
+#
+# REQUIRES
+#     A filled-in .env.<env> (copy .env.prod.example), SSH access to that
+#     environment's DEPLOY_HOST, and a clean git working tree.
+
+set -eu
+
+print_help() {
+    cat <<'EOF'
+deploy - deploys dgta-ai-service to a named environment
+
+USAGE
+    bin/deploy <env> [branch] [--omit-tests] [--auto-push]
+    bin/deploy --help
+
+OPTIONS
+    -h, --help       Show this help and exit.
+    --omit-tests     Skip running the local test suite before deploying.
+    --auto-push      Push unpushed commits without prompting.
+
+EXAMPLE
+    bin/deploy prod
+    bin/deploy prod my-feature-branch --auto-push
+
+WHAT IT DOES
+    1. Validates a clean working tree, pushes unpushed commits.
+    2. Runs bin/run-tests + bin/run-e2e locally (never on the prod host).
+    3. Pushes .env.<env> to the deploy host.
+    4. SSHes in and runs `git fetch && git checkout <branch> && git pull &&
+       ./bin/deploy-remote <env>` as a single plain remote command — NOT a
+       piped heredoc, so nothing can consume/interfere with its stdin.
+
+REQUIRES
+    A filled-in .env.<env> (copy .env.prod.example), SSH access to that
+    environment's DEPLOY_HOST, and a clean git working tree.
+EOF
+}
+
+for arg in "$@"; do
+    if [ "$arg" = "-h" ] || [ "$arg" = "--help" ]; then
+        print_help
+        exit 0
+    fi
+done
+
+ENV_NAME=${1:?'Usage: bin/deploy <env> [branch] [--omit-tests] [--auto-push] — see --help'}
+[ "$ENV_NAME" != "-h" ] && [ "$ENV_NAME" != "--help" ] || exit 0
+shift
+
+BRANCH=""
+OMIT_TESTS=false
+AUTO_PUSH=false
+for arg in "$@"; do
+    case "$arg" in
+        --omit-tests) OMIT_TESTS=true ;;
+        --auto-push) AUTO_PUSH=true ;;
+        *) BRANCH="$arg" ;;
+    esac
+done
+
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
+cd "$repo_root"
+
+BRANCH=${BRANCH:-$(git rev-parse --abbrev-ref HEAD)}
+ENV_FILE=".env.${ENV_NAME}"
+
+[ -f "$ENV_FILE" ] || {
+    echo "deploy: $ENV_FILE not found. Copy .env.prod.example to $ENV_FILE and fill it in." >&2
+    exit 1
+}
+
+field() {
+    awk -F= -v key="$1" '$0 ~ "^" key "=" { sub("^" key "=", ""); print; exit }' "$2"
+}
+
+DEPLOY_HOST=$(field DEPLOY_HOST "$ENV_FILE")
+DEPLOY_USER=$(field DEPLOY_USER "$ENV_FILE")
+DEPLOY_PATH=$(field DEPLOY_PATH "$ENV_FILE")
+DEPLOY_SSH_PORT=$(field DEPLOY_SSH_PORT "$ENV_FILE")
+DEPLOY_SSH_PORT=${DEPLOY_SSH_PORT:-22}
+
+[ -n "$DEPLOY_HOST" ] || { echo "deploy: DEPLOY_HOST is not set in $ENV_FILE." >&2; exit 1; }
+[ -n "$DEPLOY_USER" ] || { echo "deploy: DEPLOY_USER is not set in $ENV_FILE." >&2; exit 1; }
+[ -n "$DEPLOY_PATH" ] || { echo "deploy: DEPLOY_PATH is not set in $ENV_FILE." >&2; exit 1; }
+
+# --- Pre-flight: uncommitted changes ---
+if ! git diff --quiet || ! git diff --cached --quiet; then
+    echo "deploy: uncommitted changes detected. Commit or stash them before deploying." >&2
+    git status --short >&2
+    exit 1
+fi
+
+# --- Pre-flight: push unpushed commits ---
+do_push() {
+    push_cmd="$1" prompt="$2"
+    if [ "$AUTO_PUSH" = "true" ]; then
+        eval "$push_cmd" || { echo "deploy: git push failed." >&2; exit 1; }
+    else
+        printf '%s [Y/n] ' "$prompt"
+        read -r reply </dev/tty
+        reply=${reply:-Y}
+        case "$reply" in
+            [Yy]*) eval "$push_cmd" || { echo "deploy: git push failed." >&2; exit 1; } ;;
+            *) echo "Aborted." >&2; exit 1 ;;
+        esac
+    fi
+}
+
+if ! git ls-remote --exit-code origin "$BRANCH" >/dev/null 2>&1; then
+    do_push "git push -u origin '$BRANCH'" "Branch '$BRANCH' not yet on origin. Push to origin?"
+else
+    unpushed=$(git log "origin/$BRANCH..$BRANCH" --oneline 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$unpushed" -gt 0 ]; then
+        git log "origin/$BRANCH..$BRANCH" --oneline
+        do_push "git push origin '$BRANCH'" "$unpushed unpushed commit(s) on '$BRANCH'. Push to origin?"
+    fi
+fi
+
+# --- Pre-flight: test suite (always local, never --remote on the prod host) ---
+if [ "$OMIT_TESTS" = "true" ]; then
+    echo ">>> Skipping tests (--omit-tests)."
+else
+    echo ">>> Running bin/run-tests..."
+    "$script_dir/run-tests"
+    echo ">>> Running bin/run-e2e..."
+    "$script_dir/run-e2e"
+    echo "    Tests passed."
+fi
+
+REPO_URL=$(git config --get remote.origin.url) || {
+    echo "deploy: no 'origin' remote configured in this checkout." >&2
+    exit 1
+}
+
+echo ""
+echo "Deploying '$BRANCH' -> $ENV_NAME ($DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH)"
+echo ""
+
+echo ">>> Verifying $DEPLOY_PATH is a git checkout on $DEPLOY_HOST..."
+ssh -p "$DEPLOY_SSH_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "test -d '$DEPLOY_PATH/.git'" || {
+    echo "deploy: $DEPLOY_PATH is not a git checkout on $DEPLOY_HOST. This script does not bootstrap a fresh environment — clone $REPO_URL there by hand first." >&2
+    exit 1
+}
+
+echo ">>> Pushing $ENV_FILE to $DEPLOY_HOST:$DEPLOY_PATH..."
+ssh -p "$DEPLOY_SSH_PORT" "$DEPLOY_USER@$DEPLOY_HOST" \
+    "if [ -f '$DEPLOY_PATH/$ENV_FILE' ]; then cp '$DEPLOY_PATH/$ENV_FILE' '$DEPLOY_PATH/$ENV_FILE.bak-$(date +%s)'; ls -t '$DEPLOY_PATH/$ENV_FILE'.bak-* 2>/dev/null | tail -n +4 | xargs -r rm --; fi"
+scp -P "$DEPLOY_SSH_PORT" "$ENV_FILE" "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/$ENV_FILE"
+ssh -p "$DEPLOY_SSH_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "chmod 600 '$DEPLOY_PATH/$ENV_FILE'"
+echo "    Pushed."
+
+# ServerAlive*: the remote command below runs the whole build/migrate/
+# cutover sequence, several minutes with long stretches of no output (e.g.
+# `docker compose build`) — without an explicit keepalive, a network path
+# that treats that silence as idle can drop the connection and abort an
+# otherwise-healthy deploy for a reason unrelated to the code being
+# deployed.
+#
+# A single plain remote command (not a piped heredoc/`bash -s`): nothing
+# here can consume bin/deploy-remote's own stdin out from under it the way
+# a piped script's shared SSH stream could.
+echo ""
+echo ">>> Fetching, checking out $BRANCH, and handing off to bin/deploy-remote on $DEPLOY_HOST..."
+ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -p "$DEPLOY_SSH_PORT" "$DEPLOY_USER@$DEPLOY_HOST" \
+    "cd '$DEPLOY_PATH' && git fetch origin && git checkout '$BRANCH' && git pull origin '$BRANCH' && ./bin/deploy-remote '$ENV_NAME'"
+
+echo ""
+echo "  Deploy successful"
+echo "  Env    : $ENV_NAME"
+echo "  Branch : $BRANCH"
+echo "  Host   : $DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH"

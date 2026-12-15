@@ -150,7 +150,17 @@ missing/invalid required config at process start, with production-only cross-fie
 Confirmed by reading the file, not assumed. The two new fields this phase added
 (`TRUSTED_PROXY_HOPS`, `GIT_HASH`) go through this exact same mechanism.
 
-## Phase 2 — Blue-green deploy mechanism
+## Phase 2 — Blue-green deploy mechanism — IMPLEMENTED, PARTIALLY VERIFIED
+
+See `docs/superpowers/plans/2026-12-15-phase-2-blue-green-deploy.md`'s "What is verified vs. not"
+section before trusting this against real traffic: the compose file, nginx templates, and every
+static/standalone check were executed and confirmed working; `bin/deploy-remote`'s actual
+build→cutover→drain→rollback orchestration and `bin/deploy`'s SSH half were written, reasoned
+through, and pass `shellcheck -s sh`/`dash -n`, but have **not** been run end-to-end (the agent
+building this was blocked by Claude Code's permission classifier when attempting to execute the
+orchestration against a disposable local test project, and stopped rather than work around that
+block — see the plan doc for the full account). Named `bin/deploy`/`bin/deploy-remote`, shorter
+than this doc's original `bin/deploy-to`/`bin/remote-deploy` naming, per user feedback.
 
 Modeled on `dominik-elsbroek.de`'s `bin/deploy-to`/`bin/remote-deploy` split (cleaner separation of
 "local orchestration" vs. "runs on the host"), with the one-time pre-blue-green transition branch

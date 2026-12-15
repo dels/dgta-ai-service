@@ -151,11 +151,14 @@ export function createGenerationRegistry(): GenerationRegistry {
   // already mid-`reserveBudget`/mid-claim when SIGTERM arrived, and only reaches `register()`
   // afterward) must be aborted immediately too — otherwise it streams on, un-aborted, past the
   // drain timeout, and orphans exactly the way this registry's `abortAll()` exists to prevent.
-  // `waitForIdle()` alone does NOT catch this: the generation's promise IS tracked (via
-  // `trackInFlight`, from routes.ts, regardless of whether `register()` ever ran), so
-  // `waitForIdle()` correctly waits for it — but without this flag it would wait for a FULL,
+  // `waitForIdle()` alone does NOT catch this: the generation's promise is only tracked (via
+  // `trackInFlight`, from routes.ts) once the request reaches that call — a request still inside
+  // an earlier await (e.g. `getConversationForUser`) when `waitForIdle()` takes its snapshot isn't
+  // in it yet, so `waitForIdle()` can resolve before that request's eventual `register()` call
+  // even happens, missing this flag's abort-on-register entirely for that specific window. Without
+  // this flag at all, a generation that DOES get tracked before shutdown would wait for a FULL,
   // un-aborted generation to finish on its own, which for a real AI provider can easily outlast
-  // the drain timeout.
+  // the drain timeout — this flag exists for that case, not as a complete fix for every window.
   let aborting = false;
 
   return {
@@ -178,7 +181,14 @@ export function createGenerationRegistry(): GenerationRegistry {
       inFlight.add(settled);
     },
     async waitForIdle() {
-      await Promise.allSettled([...inFlight]);
+      // A single snapshot-and-await would miss a promise added to `inFlight` AFTER this starts
+      // (e.g. a request still inside an earlier await, like `getConversationForUser`, when this is
+      // first called) — loop until the set is genuinely empty, re-snapshotting each pass. Bounded
+      // by the caller's own timeout (see gracefulShutdown.ts's race against its drain timer), not
+      // by anything in here.
+      while (inFlight.size > 0) {
+        await Promise.allSettled([...inFlight]);
+      }
     },
     abortAll() {
       aborting = true;
@@ -650,8 +660,8 @@ async function runGenerationStream(ctx: RunGenerationStreamParams): Promise<void
   // a real client disconnect). Registered here, before any write below, and released ONLY at the
   // very end of this function (after the final `res.end()`) — proven necessary by this module's
   // own disconnect-handling test (stream.test.ts) and by mutation testing during Task 12 (commit
-  // ab694fa): releasing it any earlier makes a disconnect landing in the settle/persist
-  // window below invisible.
+  // fe74383, self-caught before the task's first handback): releasing it any earlier makes a
+  // disconnect landing in the settle/persist window below invisible.
   const guard = guardSseConnection(req, res, controller);
 
   const heartbeat = setInterval(() => {
@@ -734,9 +744,9 @@ async function runGenerationStream(ctx: RunGenerationStreamParams): Promise<void
     // THAT window (e.g. the client vanishes while we're still awaiting
     // `settleGeneration`/`prisma.message.create`) is still caught by `canWrite` below, instead of
     // this handler trying to write a final SSE frame to an already-dead socket. Caught by mutation
-    // testing while building Task 12 (commit ab694fa): releasing the guard here instead of
-    // at the very end made a `!res.writableEnded` regression in disconnect detection invisible to
-    // every test in this file.
+    // testing while building Task 12 (commit fe74383, self-caught before the task's first
+    // handback): releasing the guard here instead of at the very end made a `!res.writableEnded`
+    // regression in disconnect detection invisible to every test in this file.
     clearInterval(heartbeat);
   }
 

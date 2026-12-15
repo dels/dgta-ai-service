@@ -320,7 +320,7 @@ export async function settleGeneration(
     // create a UsageRecord — e.g. both COMPLETED, or both charging a nonzero conservative amount; a
     // double-settle where neither attempt creates a UsageRecord at all, e.g. both CANCELLED with
     // zero actual usage, previously went through with no error at all — found via review,
-    // reproduced as a failing test first (commit 2a901c8).
+    // reproduced as a failing test first (commit 0cc2002).
     //
     // Running this claim before ANY other read (including the read below, which exists only to
     // recover `periodMonth`) is not cosmetic: a future change that read the reservation first and

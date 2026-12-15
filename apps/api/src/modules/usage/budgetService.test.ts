@@ -1220,8 +1220,7 @@ describe('settleGeneration', () => {
    * UsageRecord insert — meaning the loser's rejection would come from the incidental
    * `UsageRecord.generationId` unique constraint instead of the double-settle guard this test is
    * meant to exercise, and would pass identically with the guard deleted (caught via mutation
-   * testing before this test was trusted — fixed alongside the rest of commit 2a901c8's review
-   * fix pass).
+   * testing before this test was trusted — this test was introduced in commit 0cc2002).
    */
   it('two concurrent settleGeneration calls (COMPLETED vs CANCELLED, CANCELLED side computing zero real cost) for the same generation: exactly one wins with GenerationAlreadySettledError, exactly one UsageRecord exists', async () => {
     const prisma = getTestPrisma();

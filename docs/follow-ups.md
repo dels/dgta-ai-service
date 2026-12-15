@@ -58,12 +58,21 @@ reasoning where one exists.
   existing local account (magic-link member or the seeded admin) fails closed (401) rather than
   offering any account-linking flow. Deliberate, not an oversight — a real linking flow (proving
   the two identities belong to the same person before merging them) needs its own design in a
-  later plan. **Concrete, currently-live consequence**: with `AUTH_MODE=oidc`, the seeded
-  `INITIAL_ADMIN_EMAIL` admin (created by `prisma/seed.ts` with no `Membership` row, since
-  magic-link never needed one) has NO working login path at all — their first OIDC login attempt
-  hits exactly this email-collision rejection, regardless of `email_verified`. Until the linking
-  flow above exists, an operator running in pure `oidc` mode needs a different bootstrap path for
-  their first admin (not designed or implemented here).
+  later plan. **Concrete, currently-live consequence**: with `AUTH_MODE=oidc`, following this
+  project's own `README.md` order (seed the database, then log in) leaves the seeded
+  `INITIAL_ADMIN_EMAIL` admin with no working OIDC login for that pre-existing `User` row — the
+  check order is `email_verified` first (rejects `false`/absent before any collision check even
+  runs), then the email-collision check (rejects `true` too, since the row already exists). Either
+  way the seed-first order is a dead end for that email. **This is specific to the row already
+  existing before the first OIDC login, not an absolute "no OIDC login can ever work" limitation**:
+  `prisma/seed.ts`'s admin upsert is keyed by email and sets `role: 'ADMIN'` on both create and
+  update, so completing a first-ever OIDC login *before* ever running the seed (or after deleting
+  its unused admin row) would let OIDC create the `User`+`Membership` normally, and a later seed
+  run would then promote it to admin. Identified by review, not exercised by any test — do not
+  treat it as a verified, supported path without trying it. Until the linking flow above exists,
+  pick one of these orderings deliberately for a pure `oidc`-mode deployment's first admin, rather
+  than assuming the README's default seed-first order "just works" for OIDC the way it does for
+  magic-link.
 - **The OIDC callback's error responses land as raw `application/problem+json`, not a styled page.**
   `GET /api/auth/oidc/callback` is a top-level browser navigation (the IdP redirects the browser
   here directly), so a rejected login (401) currently shows the member a bare JSON error body
@@ -88,6 +97,20 @@ reasoning where one exists.
   switches `AI_PROVIDER` from `mock` to `openai`. Until then, switching providers requires a
   manual database update to every affected `AssistantVersion` row alongside the env change, or
   every message on that assistant will 500.
+
+## Operational consequence of Fix 4 (graceful shutdown draining)
+
+- **Every generation aborted by an ordinary shutdown settles as `CANCELLED` and is charged its
+  full reservation.** `settleGeneration` only passes through real token counts for a `COMPLETED`
+  outcome (`streamService.ts`'s settle call) — a shutdown-triggered abort is `CANCELLED`, so it
+  always takes the conservative full-reservation charge, and the member's client sees
+  `message.cancelled`. This is the same deliberately conservative direction this app already takes
+  for a member-initiated Stop or a provider error (see `docs/decisions.md`'s Fix 2 entry) — not a
+  regression Fix 4 introduces, just a consequence worth knowing about: a deploy or restart that
+  lands mid-stream for several members now reliably charges each of them the full reservation for
+  a reply they never received, every time, instead of occasionally leaving the generation
+  orphaned. Worth revisiting once/if a lighter-weight "shutdown-cancelled, not member-cancelled"
+  outcome is ever worth distinguishing for billing purposes.
 
 ## Latent, currently-unreachable races (found during Task 14, confirmed not live bugs)
 

@@ -87,16 +87,29 @@ reviewer could see. Code comments and test names across the codebase cite these 
    section above for the policy. Separately, `AuthRouterDeps.magicLinkStrategy` is now optional,
    and `app.ts` only passes it when `env.authMode !== 'oidc'` — magic-link's routes 404 in oidc
    mode instead of staying reachable regardless of the configured mode. **Operator consequence,
-   corrected**: with `AUTH_MODE=oidc`, the seeded `INITIAL_ADMIN_EMAIL` admin has NO login path at
-   all, full stop — not merely a login that additionally requires `email_verified: true`. The seed
-   script (`prisma/seed.ts`) creates that admin's `User` row with no `Membership` (magic-link never
-   needed one); `oidcStrategy.ts`'s `upsertUser` finds no `Membership` for a first-ever OIDC `sub`
-   and falls through to `prisma.user.create`, which hits the pre-existing `User.email` unique
-   constraint and is rejected as an email collision (401) — this happens regardless of
-   `email_verified`, before that claim is even relevant. There is no supported workaround today
-   (manually inserting a `Membership` row is NOT documented or tested as a safe substitute for a
-   real login flow); closing this is the same OIDC-account-linking gap already tracked in
-   `docs/follow-ups.md`, now with this specific admin-lockout consequence called out there too.
+   corrected a second time (an earlier version of this entry got the mechanism backwards and then
+   overcorrected into a false "no path at all, period" claim — both caught by independent review,
+   not self-caught)**: `oidcStrategy.ts`'s `handleCallback` checks `email_verified` FIRST, before
+   `upsertUser` is ever called — so if the IdP's claim is `false` or absent, that's what rejects
+   the login (401), not a collision. Only when `email_verified === true` does the flow reach
+   `upsertUser`, and *that's* where the seeded admin specifically hits a problem: the seed script
+   (`prisma/seed.ts`) creates `INITIAL_ADMIN_EMAIL`'s `User` row with no `Membership` (magic-link
+   never needed one), `upsertUser` finds no `Membership` for a first-ever OIDC `sub`, falls through
+   to `prisma.user.create`, and that hits the pre-existing `User.email` unique constraint — an
+   email collision (401). Net effect for the documented, seed-then-first-OIDC-login order this
+   project's own `README.md` recommends: the seeded admin cannot log in via OIDC regardless of
+   `email_verified` (rejected one way or the other), but NOT because no OIDC login path could ever
+   work for that email — it's specifically because the `User` row already exists before the first
+   OIDC login attempt. **A real, but untested, alternative bootstrap order exists**:
+   `prisma/seed.ts`'s admin upsert is keyed by email and sets `role: 'ADMIN', status: 'ACTIVE'`
+   regardless of whether the row is being created or updated — so if an operator completed a
+   first-ever OIDC login (with `email_verified: true`) BEFORE ever running the seed script (or
+   after deleting the seed's unused admin `User` row), OIDC's `upsertUser` would create a fresh
+   `User`+`Membership` normally, and a *subsequent* seed run would then promote that same row to
+   admin via the upsert's `update` branch. This ordering was identified by review, not exercised by
+   any test in this plan — do not rely on it without verifying it directly first. The durable fix
+   (a real account-linking/bootstrap flow, not an operator-memorized command order) is the same
+   OIDC-account-linking gap already tracked in `docs/follow-ups.md`.
    Separately (unrelated to the admin case above): if an IdP returns `email` directly in the ID
    token but omits `email_verified` from it, `oidcStrategy.ts` does NOT fall back to userinfo for
    the verification claim — it is read only from whichever source actually provided `email`, so

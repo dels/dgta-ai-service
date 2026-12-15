@@ -58,7 +58,12 @@ reasoning where one exists.
   existing local account (magic-link member or the seeded admin) fails closed (401) rather than
   offering any account-linking flow. Deliberate, not an oversight — a real linking flow (proving
   the two identities belong to the same person before merging them) needs its own design in a
-  later plan.
+  later plan. **Concrete, currently-live consequence**: with `AUTH_MODE=oidc`, the seeded
+  `INITIAL_ADMIN_EMAIL` admin (created by `prisma/seed.ts` with no `Membership` row, since
+  magic-link never needed one) has NO working login path at all — their first OIDC login attempt
+  hits exactly this email-collision rejection, regardless of `email_verified`. Until the linking
+  flow above exists, an operator running in pure `oidc` mode needs a different bootstrap path for
+  their first admin (not designed or implemented here).
 - **The OIDC callback's error responses land as raw `application/problem+json`, not a styled page.**
   `GET /api/auth/oidc/callback` is a top-level browser navigation (the IdP redirects the browser
   here directly), so a rejected login (401) currently shows the member a bare JSON error body

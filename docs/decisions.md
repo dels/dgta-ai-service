@@ -37,14 +37,14 @@ instead.
 ## CSRF: hand-rolled, not the `csurf` package
 
 CSRF protection (`apps/api/src/lib/csrf.ts`, `apps/api/src/middleware/csrfProtection.ts`) is a
-hand-rolled HMAC-based synchronizer-token scheme, not the `csurf` npm package. `csurf` has been
-unmaintained and deprecated by its own authors for an extended period, with known advisories
-against its default (and only well-documented) cookie-based mode, and no active maintenance to
-address them. This app's auth model already has a server-side session row with a random
-`csrfSecret` generated once at session creation — deriving an HMAC of that secret per response and
-comparing it against a client-echoed `X-CSRF-Token` header is a small amount of code with no third
-dependency, fully reviewable, and avoids relying on an abandoned package for a security-critical
-check. See `apps/api/src/lib/csrf.ts`'s own doc comment for the token derivation details.
+hand-rolled HMAC-based synchronizer-token scheme, not the `csurf` npm package — the plan document's
+own stated reason, confirmed directly against npm at the time of writing
+(`npm view csurf deprecated`): "This package is archived and no longer maintained." (npm's listing
+also flags it `DEPRECATED` with the same text.) This app's auth model already has a server-side
+session row with a random `csrfSecret` generated once at session creation — deriving an HMAC of
+that secret per response and comparing it against a client-echoed `X-CSRF-Token` header is a small
+amount of code with no third dependency on an archived package for a security-critical check. See
+`apps/api/src/lib/csrf.ts`'s own doc comment for the token derivation details.
 
 ## OIDC `email_verified`: fail closed on absent, not just on `false`
 
@@ -58,7 +58,10 @@ project's CLAUDE.md rule — "do not replace a missing security decision with an
 reopen the exact account-confusion path (an attacker registering an unverified address at the IdP
 before the real owner ever logs in) this check exists to close. The practical cost is that this
 app cannot (yet) integrate with an IdP that omits `email_verified` entirely; closing that gap
-needs its own explicit configuration decision, tracked in `docs/follow-ups.md`.
+needs its own explicit configuration decision, tracked in `docs/follow-ups.md`. Also rejected the
+same way: an IdP whose ID token carries `email` directly but omits `email_verified` from it —
+`email_verified` is read only from whichever source (ID token or the userinfo fallback) actually
+provided the `email` claim, with no separate fallback to userinfo for `email_verified` alone.
 
 ## Plan 1 final whole-branch review: what each numbered fix changed
 
@@ -83,12 +86,22 @@ reviewer could see. Code comments and test names across the codebase cite these 
 3. **OIDC `email_verified` + magic-link route gating.** See this file's own `email_verified`
    section above for the policy. Separately, `AuthRouterDeps.magicLinkStrategy` is now optional,
    and `app.ts` only passes it when `env.authMode !== 'oidc'` — magic-link's routes 404 in oidc
-   mode instead of staying reachable regardless of the configured mode. **Operator consequence**:
-   with `AUTH_MODE=oidc`, the seeded admin (created via magic-link's allow-list model) has no
-   login path at all until they also complete a first OIDC login under the SAME email — and that
-   first OIDC login will itself fail (401) unless the IdP's `email_verified` claim is exactly
-   `true` for that email. If the organization's real IdP never emits this claim, OIDC login is
-   unusable under this fail-closed policy until the escape hatch noted above exists.
+   mode instead of staying reachable regardless of the configured mode. **Operator consequence,
+   corrected**: with `AUTH_MODE=oidc`, the seeded `INITIAL_ADMIN_EMAIL` admin has NO login path at
+   all, full stop — not merely a login that additionally requires `email_verified: true`. The seed
+   script (`prisma/seed.ts`) creates that admin's `User` row with no `Membership` (magic-link never
+   needed one); `oidcStrategy.ts`'s `upsertUser` finds no `Membership` for a first-ever OIDC `sub`
+   and falls through to `prisma.user.create`, which hits the pre-existing `User.email` unique
+   constraint and is rejected as an email collision (401) — this happens regardless of
+   `email_verified`, before that claim is even relevant. There is no supported workaround today
+   (manually inserting a `Membership` row is NOT documented or tested as a safe substitute for a
+   real login flow); closing this is the same OIDC-account-linking gap already tracked in
+   `docs/follow-ups.md`, now with this specific admin-lockout consequence called out there too.
+   Separately (unrelated to the admin case above): if an IdP returns `email` directly in the ID
+   token but omits `email_verified` from it, `oidcStrategy.ts` does NOT fall back to userinfo for
+   the verification claim — it is read only from whichever source actually provided `email`, so
+   such an IdP is rejected the same as one that omits the claim entirely (the fail-closed policy
+   above applies either way; no special-case fallback was added for this combination).
 4. **Drain in-flight generations on ordinary shutdown.** `GenerationRegistry` gained `abortAll()`;
    `server.ts` constructs one explicit instance shared by `createApp` and
    `createGracefulShutdown`; shutdown now aborts and awaits every in-flight generation (bounded by

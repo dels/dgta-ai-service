@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ProblemDetailsSchema } from './errors.js';
-import { MeResponseSchema, RequestMagicLinkSchema, VerifyMagicLinkSchema } from './auth.js';
+import { AuthConfigResponseSchema, MeResponseSchema, RequestMagicLinkSchema, VerifyMagicLinkSchema } from './auth.js';
 import { AssistantSummarySchema } from './assistant.js';
 import {
   ConversationListResponseSchema,
@@ -67,6 +67,20 @@ describe('MeResponseSchema', () => {
 
   it('rejects a role outside the enum', () => {
     expect(() => MeResponseSchema.parse({ id: 'u1', email: 'a@example.test', role: 'SUPERADMIN' })).toThrow();
+  });
+});
+
+describe('AuthConfigResponseSchema', () => {
+  it('accepts authMode: "magic-link"', () => {
+    expect(AuthConfigResponseSchema.parse({ authMode: 'magic-link' })).toEqual({ authMode: 'magic-link' });
+  });
+
+  it('accepts authMode: "oidc"', () => {
+    expect(AuthConfigResponseSchema.parse({ authMode: 'oidc' })).toEqual({ authMode: 'oidc' });
+  });
+
+  it('rejects an authMode outside the enum', () => {
+    expect(() => AuthConfigResponseSchema.parse({ authMode: 'password' })).toThrow();
   });
 });
 

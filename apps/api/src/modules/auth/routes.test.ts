@@ -89,6 +89,22 @@ beforeEach(async () => {
   await resetTestDb();
 });
 
+describe('GET /api/auth/config (Fix 8 of the final whole-branch review, docs/decisions.md)', () => {
+  it('reports authMode: "magic-link" with no session/cookie required', async () => {
+    const app = appWith();
+    const res = await request(app).get('/api/auth/config');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ authMode: 'magic-link' });
+  });
+
+  it('reports authMode: "oidc" when the server is configured for it', async () => {
+    const { app } = await oidcAppWith();
+    const res = await request(app).get('/api/auth/config');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ authMode: 'oidc' });
+  });
+});
+
 describe('POST /api/auth/magic-link', () => {
   it('responds 202 with an identical body regardless of whether the email exists (no user enumeration)', async () => {
     const mailer = fakeMailer();

@@ -1,5 +1,5 @@
 import type { PrismaClient } from '@prisma/client';
-import { MeResponseSchema, RequestMagicLinkSchema, VerifyMagicLinkSchema } from '@dgta/shared';
+import { AuthConfigResponseSchema, MeResponseSchema, RequestMagicLinkSchema, VerifyMagicLinkSchema } from '@dgta/shared';
 import { Router } from 'express';
 import type { AppEnv } from '../../config/env.js';
 import { issueCsrfToken } from '../../lib/csrf.js';
@@ -61,6 +61,17 @@ function csrfCookieOptions(env: AppEnv, expiresAt: Date) {
 export function createAuthRouter(deps: AuthRouterDeps): Router {
   const { prisma, clock, env, sessions } = deps;
   const router = Router();
+
+  // Unauthenticated and mounted regardless of auth mode (Fix 8 of the final whole-branch review,
+  // docs/decisions.md): lets the SPA's LoginPage decide what to render — a magic-link form, an
+  // OIDC/SSO entry point, or both — from the server's ACTUAL current `env.authMode`, rather than
+  // guessing from a build-time constant or only discovering OIDC is configured by someone typing
+  // `/api/auth/oidc/login` directly in the browser. No session/user data of any kind — just the
+  // mode — so there is nothing here for an unauthenticated caller to learn that isn't already
+  // observable externally (e.g. which of magic-link's/oidc's routes 404 vs. don't).
+  router.get('/config', (_req, res) => {
+    res.status(200).json(AuthConfigResponseSchema.parse({ authMode: env.authMode }));
+  });
 
   // Only registered when `deps.magicLinkStrategy` was supplied (app.ts only does so when
   // `env.authMode !== 'oidc'`) — mirrors the oidc block below exactly: when it's `undefined`

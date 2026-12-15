@@ -1,11 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { navigateToOidcLogin } from '@/lib/navigation.js';
-import LoginPage from './LoginPage.js';
+import { navigateTo } from '@/lib/navigation.js';
+import LoginPage, { OIDC_LOGIN_PATH } from './LoginPage.js';
 
 vi.mock('@/lib/navigation.js', () => ({
-  navigateToOidcLogin: vi.fn(),
+  navigateTo: vi.fn(),
 }));
 
 function renderLoginPage() {
@@ -73,7 +73,11 @@ describe('LoginPage', () => {
 
     fireEvent.click(ssoButton);
 
-    expect(navigateToOidcLogin).toHaveBeenCalledOnce();
+    // Asserts the EXACT path, not just "navigated somewhere" — a typo in the hardcoded path would
+    // be invisible to a looser assertion, since the mock itself can't know what the real path
+    // should be.
+    expect(navigateTo).toHaveBeenCalledExactlyOnceWith(OIDC_LOGIN_PATH);
+    expect(OIDC_LOGIN_PATH).toBe('/api/auth/oidc/login');
     expect(vi.mocked(fetch).mock.calls.length).toBe(fetchCallsBeforeClick);
   });
 

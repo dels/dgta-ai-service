@@ -6,7 +6,13 @@ import { Button } from '@/components/ui/button.js';
 import { Input } from '@/components/ui/input.js';
 import { useAuthConfig } from '@/hooks/useAuthConfig.js';
 import { apiFetch } from '@/lib/api.js';
-import { navigateToOidcLogin } from '@/lib/navigation.js';
+import { navigateTo } from '@/lib/navigation.js';
+
+/** `/api/auth/oidc/login` — the server route that 302s the browser to the IdP's authorization
+ * endpoint (see apps/api's `routes.ts`). A named constant (not inlined at the click handler) so
+ * `LoginPage.test.tsx` can import and assert against the exact same value, rather than duplicating
+ * the literal string. */
+export const OIDC_LOGIN_PATH = '/api/auth/oidc/login';
 
 /**
  * Deliberately shows the same confirmation regardless of whether the
@@ -70,7 +76,7 @@ export default function LoginPage() {
         )}
 
         {showSsoOption && (
-          <Button type="button" className="w-full" onClick={() => navigateToOidcLogin()}>
+          <Button type="button" className="w-full" onClick={() => navigateTo(OIDC_LOGIN_PATH)}>
             Mit Single Sign-On anmelden
           </Button>
         )}

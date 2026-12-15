@@ -464,6 +464,28 @@ export async function handleStreamMessage(deps: StreamServiceDeps, params: Handl
     where: { id: conversation.assistantVersionId },
   });
 
+  // Fail-closed provider-identity guard (Fix 1 of the final whole-branch review,
+  // docs/decisions.md): `assistantVersion.provider` is a DB string (seeded, or later
+  // admin-editable once Plan 2 exists), not a guarantee that the provider actually wired up for
+  // this whole process (`aiProvider`, built once from `env.AI_PROVIDER` by
+  // `providerFactory.ts`'s `createAIProvider`) agrees with it. Without this check, a mismatch
+  // (e.g. `env.AI_PROVIDER=openai` while this assistant's seeded row still says `'mock'`) would
+  // make `estimateMaxCostMicros` take its zero-cost `provider === 'mock'` branch and reserve 0,
+  // while the REAL `OpenAIProvider` below still gets called and spends real money — a live budget
+  // bypass. Checked here, BEFORE `estimateMaxCostMicros`/`reserveBudget` ever run, deliberately:
+  // rejecting any later (e.g. right before `aiProvider.streamResponse`) would leave a `RESERVED`
+  // `Generation`/`OPEN` `UsageReservation` behind with nothing to ever settle it, which — combined
+  // with `maxConcurrentGenerationsPerMember: 1` — would lock the member out exactly like the
+  // orphaned-generation gap Fix 4 closes for an ordinary shutdown. Same fail-closed 500 pattern as
+  // `estimateMaxCostMicros`'s own "no pricing configured" guard just below this.
+  if (assistantVersion.provider !== aiProvider.id) {
+    throw new ProblemDetailsError({
+      status: 500,
+      title: 'Internal Server Error',
+      detail: 'This assistant is configured for a different AI provider than the one currently running.',
+    });
+  }
+
   // See module doc comment, decision 3: a client-supplied `body.history` is ignored for a
   // non-temporary conversation — the DB is authoritative once persistence exists at all.
   const priorTurns: Array<{ role: 'user' | 'assistant'; content: string }> = conversation.isTemporary
@@ -624,6 +646,16 @@ async function runGenerationStream(ctx: RunGenerationStreamParams): Promise<void
       } else if (event.type === 'completed') {
         content = event.content;
         usage = event.usage;
+        if (usage === undefined) {
+          // Known, documented-as-possible edge case (see AIStreamEvent's doc comment and
+          // openAiProvider.ts's mapUsage) — rare, and billed via settleGeneration's conservative
+          // full-reservation-charge fallback (hasKnownUsage === false) rather than under-billed as
+          // zero. Worth knowing about in production, never silently swallowed.
+          req.log?.warn(
+            { generationId },
+            'AI provider completed without usage data; the full reservation will be conservatively charged',
+          );
+        }
         providerRequestId = event.providerRequestId;
         outcome = 'COMPLETED';
         break;
@@ -717,12 +749,21 @@ async function runGenerationStream(ctx: RunGenerationStreamParams): Promise<void
   const canWrite = !guard.isDisconnected() && !res.writableEnded;
   if (canWrite) {
     try {
-      if (outcome === 'COMPLETED' && usage) {
-        await writeSseFrame(
-          res,
-          { type: 'usage.updated', data: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } },
-          controller.signal,
-        );
+      if (outcome === 'COMPLETED') {
+        // `usage.updated` is only written when usage is actually known — see the `completed`
+        // event handling above (Fix 2 of the final whole-branch review, docs/decisions.md).
+        // `message.completed` must ALWAYS be written on a COMPLETED outcome regardless: before
+        // this fix, both frames were gated on `usage` being truthy, so a completed generation
+        // with genuinely unknown usage (now possible since `usage` can be `undefined`) would
+        // write NEITHER frame — the client would hang with no terminal event at all, even though
+        // the DB already recorded the generation as COMPLETED.
+        if (usage) {
+          await writeSseFrame(
+            res,
+            { type: 'usage.updated', data: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } },
+            controller.signal,
+          );
+        }
         await writeSseFrame(res, { type: 'message.completed', data: { messageId: generationId, content } }, controller.signal);
       } else if (outcome === 'CANCELLED') {
         await writeSseFrame(res, { type: 'message.cancelled', data: { messageId: generationId } }, controller.signal);

@@ -271,6 +271,43 @@ describe('OpenAIProvider', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('maps a response.completed with no usage field at all to AIStreamEvent usage: undefined, never an all-zero fallback', async () => {
+    // Fix 2 of the final whole-branch review (docs/decisions.md): the Responses API is
+    // documented to always include `usage` on a terminal event, but the shipped type marks it
+    // optional — this is the documented-as-possible edge case where it's genuinely absent.
+    // `mapUsage` previously fell back to `{ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0
+    // }`, which is numeric, not `undefined` — budgetService.ts's `settleGeneration` (`hasKnownUsage`)
+    // treats a numeric 0 as "known usage of zero" and bills accordingly, completely bypassing its
+    // own conservative full-reservation-charge safety net, which only engages on `undefined`.
+    const { fakeFetch, calls } = createFakeFetch([
+      () =>
+        sseResponse([
+          deltaFrame('Hallo'),
+          {
+            type: 'response.completed',
+            sequence_number: 99,
+            response: {
+              id: 'resp_no_usage',
+              object: 'response',
+              output_text: 'Hallo',
+              // Deliberately no `usage` key at all.
+            },
+          },
+        ]),
+    ]);
+    const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: FAKE_BASE_URL, fetch: fakeFetch });
+
+    const events = await collect(provider.streamResponse(SAMPLE_REQUEST));
+
+    const completed = events.at(-1);
+    expect(completed?.type).toBe('completed');
+    expect(completed && completed.type === 'completed' ? completed.usage : 'MISSING-COMPLETED-EVENT').toBeUndefined();
+    // `usage` must be ABSENT from the event object entirely, not merely `undefined`-valued — an
+    // explicit `usage: undefined` key could still slip through a careless destructure/spread.
+    expect(completed && completed.type === 'completed' ? 'usage' in completed : true).toBe(false);
+    expect(calls).toHaveLength(1);
+  });
+
   it('maps response.incomplete the same way as response.completed (partial content is still billed)', async () => {
     const { fakeFetch, calls } = createFakeFetch([
       () =>

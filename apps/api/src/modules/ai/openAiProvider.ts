@@ -139,19 +139,23 @@ function buildRequestBody(request: AIRequest): ResponseCreateParamsStreaming {
   return base;
 }
 
-function mapUsage(usage: ResponseUsage | undefined): {
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-} {
+function mapUsage(
+  usage: ResponseUsage | undefined,
+): { inputTokens: number; cachedInputTokens: number; outputTokens: number } | undefined {
   if (!usage) {
-    // Known gap (flagged for Task 11, the budget/settlement service): the Responses API
-    // is documented to always include `usage` on a terminal `response.completed`/
-    // `response.incomplete` event, but the type marks it optional. If this branch ever
-    // fires in production it means a real response completed with no usage data — settle
-    // with zero rather than throwing away already-generated content, but this under-bills
-    // and should be investigated, not silently trusted.
-    return { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+    // The Responses API is documented to always include `usage` on a terminal
+    // `response.completed`/`response.incomplete` event, but the type marks it optional — this
+    // branch is the known, documented-as-possible edge case where a real response completes with
+    // no usage data. Returning `undefined` (NOT an all-zero object) is deliberate: a numeric `0`
+    // would be indistinguishable from "the provider reported zero usage" to
+    // `budgetService.ts`'s `settleGeneration` (`hasKnownUsage`), which only engages its
+    // conservative full-reservation charge on `undefined` — see this module's caller
+    // (streamService.ts) for where that charge actually gets applied, and the `AIStreamEvent`
+    // doc comment (aiProvider.ts) for the full reasoning. Fixed as part of Fix 2 of the final
+    // whole-branch review (docs/decisions.md); this branch firing in production is still rare
+    // and worth investigating (streamService.ts logs a warning when it does), never silently
+    // trusted.
+    return undefined;
   }
   return {
     inputTokens: usage.input_tokens,
@@ -186,6 +190,7 @@ function mapCitation(
  * task-10-report.md) into this module's `AIStreamEvent` union.
  */
 export class OpenAIProvider implements AIProvider {
+  readonly id = 'openai' as const;
   private readonly client: OpenAI;
   private readonly timeoutMs: number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -270,10 +275,11 @@ export class OpenAIProvider implements AIProvider {
             }
             case 'response.completed':
             case 'response.incomplete': {
+              const usage = mapUsage(event.response.usage);
               yield {
                 type: 'completed',
                 content,
-                usage: mapUsage(event.response.usage),
+                ...(usage ? { usage } : {}),
                 providerRequestId: event.response.id,
               };
               return;

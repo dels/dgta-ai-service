@@ -40,6 +40,7 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
  * cases from downstream consumers of this provider).
  */
 export class MockAIProvider implements AIProvider {
+  readonly id = 'mock' as const;
   private readonly script: AIStreamEvent[] | undefined;
   private readonly delayMs: number;
 

@@ -37,7 +37,11 @@ const CLOCK_START = new Date('2026-04-01T08:00:00.000Z');
 
 // --- Fixtures -----------------------------------------------------------------------------
 
-async function createPublishedAssistant(prisma: PrismaClient, slug: string) {
+async function createPublishedAssistant(
+  prisma: PrismaClient,
+  slug: string,
+  opts: { provider?: string; model?: string } = {},
+) {
   const assistant = await prisma.assistant.create({
     data: { slug, name: `Test assistant ${slug}`, description: `Test assistant description for ${slug}` },
   });
@@ -49,8 +53,8 @@ async function createPublishedAssistant(prisma: PrismaClient, slug: string) {
       systemPrompt: 'You are a helpful test assistant.',
       welcomeMessage: 'Welcome!',
       conversationStarters: [],
-      provider: 'mock',
-      model: 'mock-default',
+      provider: opts.provider ?? 'mock',
+      model: opts.model ?? 'mock-default',
       modelParameters: {},
       maxOutputTokens: 256,
     },
@@ -74,12 +78,29 @@ async function seedGlobalBudget(prisma: PrismaClient, monthlyLimitMicros: bigint
 class SpyAIProvider implements AIProvider {
   readonly calls: AIRequest[] = [];
   readonly signals: Array<AbortSignal | undefined> = [];
+  readonly id: AIProvider['id'];
 
-  constructor(private readonly inner: AIProvider) {}
+  constructor(private readonly inner: AIProvider) {
+    this.id = inner.id;
+  }
 
   streamResponse(request: AIRequest, signal?: AbortSignal): AsyncIterable<AIStreamEvent> {
     this.calls.push(request);
     this.signals.push(signal);
+    return this.inner.streamResponse(request, signal);
+  }
+}
+
+/** Wraps an inner `AIProvider` but reports a DIFFERENT `id` — used to simulate a real,
+ * non-mock `AIProvider` (e.g. `'openai'`) being wired up for the whole process, without actually
+ * depending on the OpenAI SDK/network. Exists only for Fix 1's provider-identity-mismatch tests. */
+class RelabeledAIProvider implements AIProvider {
+  constructor(
+    private readonly inner: AIProvider,
+    readonly id: AIProvider['id'],
+  ) {}
+
+  streamResponse(request: AIRequest, signal?: AbortSignal): AsyncIterable<AIStreamEvent> {
     return this.inner.streamResponse(request, signal);
   }
 }
@@ -95,13 +116,17 @@ interface TestContext {
   provider: SpyAIProvider;
 }
 
-async function setupTestServer(opts: { providerDelayMs?: number; script?: AIStreamEvent[] } = {}): Promise<TestContext> {
+async function setupTestServer(
+  opts: { providerDelayMs?: number; script?: AIStreamEvent[]; providerId?: AIProvider['id'] } = {},
+): Promise<TestContext> {
   const prisma = getTestPrisma();
   const clock = new ManualClock(CLOCK_START);
   const mailer = fakeMailer();
   const registry = createGenerationRegistry();
   const inner = new MockAIProvider({ delayMs: opts.providerDelayMs ?? 1, ...(opts.script ? { script: opts.script } : {}) });
-  const provider = new SpyAIProvider(inner);
+  const relabeled: AIProvider =
+    opts.providerId !== undefined && opts.providerId !== 'mock' ? new RelabeledAIProvider(inner, opts.providerId) : inner;
+  const provider = new SpyAIProvider(relabeled);
 
   const app = createApp({
     env: testEnv(),
@@ -997,6 +1022,158 @@ describe('idempotency replay disconnect handling (fix pass: Finding 2)', () => {
     expect(res.writableEnded).toBe(true);
     // The defining property of a replay: the AI provider is never touched.
     expect(provider.calls).toHaveLength(0);
+  });
+});
+
+describe('AI provider identity guard (Fix 1: assistantVersion.provider must match the wired AIProvider.id)', () => {
+  it('rejects with 500 and reserves nothing when the assistant is seeded for "mock" but the real wired provider reports a different id', async () => {
+    // A real GLOBAL budget row IS seeded here (unlike the other early-rejection tests) — this
+    // assistant is seeded for 'mock', so estimateMaxCostMicros takes its zero-cost 'mock' branch
+    // regardless of whether the guard runs, and reserveBudget would otherwise succeed cleanly.
+    // Without this, a missing GLOBAL budget row would make the request fail for an unrelated
+    // reason, which would make this test pass even without the real guard in place — not a valid
+    // discrimination (confirmed empirically: see the final report's revert-and-rerun check).
+    const ctx = await setupTestServer({ providerId: 'openai' });
+    try {
+      const { assistant, version } = await createPublishedAssistant(ctx.prisma, 'provider-mismatch');
+      await createMember(ctx.prisma, 'mismatch@example.com');
+      await seedGlobalBudget(ctx.prisma, 1_000_000_000n);
+      const session = await loginViaMagicLink(ctx.app, ctx.mailer, 'mismatch@example.com');
+      const user = await ctx.prisma.user.findUniqueOrThrow({ where: { email: 'mismatch@example.com' } });
+      const conversation = await ctx.prisma.conversation.create({
+        data: { userId: user.id, assistantId: assistant.id, assistantVersionId: version.id },
+      });
+
+      const res = await fetch(`http://127.0.0.1:${ctx.port}/api/conversations/${conversation.id}/messages/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: session.cookieHeader,
+          'X-CSRF-Token': session.csrfToken,
+        },
+        body: JSON.stringify({ content: 'Das sollte nie laufen', idempotencyKey: randomUUID() }),
+      });
+
+      expect(res.status).toBe(500);
+      // Failed CLOSED: the real provider must never have been invoked, and nothing was reserved.
+      expect(ctx.provider.calls).toHaveLength(0);
+      expect(await ctx.prisma.generation.count({ where: { conversationId: conversation.id } })).toBe(0);
+      expect(await ctx.prisma.usageReservation.count()).toBe(0);
+    } finally {
+      await teardownTestServer(ctx);
+    }
+  });
+
+  it('proceeds normally when assistantVersion.provider matches the wired AIProvider.id, even for a non-mock provider', async () => {
+    const ctx = await setupTestServer({ providerId: 'openai' });
+    try {
+      const { assistant, version } = await createPublishedAssistant(ctx.prisma, 'provider-match', {
+        provider: 'openai',
+        model: 'openai-test-model',
+      });
+      await createMember(ctx.prisma, 'match@example.com');
+      await seedGlobalBudget(ctx.prisma, 1_000_000_000n);
+      await ctx.prisma.modelPrice.create({
+        data: {
+          provider: 'openai',
+          model: 'openai-test-model',
+          inputPricePerMillionMicros: 1_000_000n,
+          outputPricePerMillionMicros: 1_000_000n,
+          validFrom: new Date('2020-01-01T00:00:00.000Z'),
+        },
+      });
+      const session = await loginViaMagicLink(ctx.app, ctx.mailer, 'match@example.com');
+      const user = await ctx.prisma.user.findUniqueOrThrow({ where: { email: 'match@example.com' } });
+      const conversation = await ctx.prisma.conversation.create({
+        data: { userId: user.id, assistantId: assistant.id, assistantVersionId: version.id },
+      });
+
+      const stream = postSse({
+        port: ctx.port,
+        path: `/api/conversations/${conversation.id}/messages/stream`,
+        body: { content: 'Das sollte normal laufen', idempotencyKey: randomUUID() },
+        cookie: session.cookieHeader,
+        csrfToken: session.csrfToken,
+      });
+      await stream.finished;
+
+      expect(await stream.statusCode).toBe(200);
+      expect(stream.events.some((e) => e.type === 'message.completed')).toBe(true);
+      expect(ctx.provider.calls).toHaveLength(1);
+
+      const generation = await ctx.prisma.generation.findFirstOrThrow({ where: { conversationId: conversation.id } });
+      expect(generation.status).toBe('COMPLETED');
+    } finally {
+      await teardownTestServer(ctx);
+    }
+  });
+});
+
+describe('usage settlement when the provider reports no usage (Fix 2: undefined, never laundered into zero)', () => {
+  it('conservatively charges the full reservation, records null token counts, logs a warning, and still writes message.completed with no usage.updated frame', async () => {
+    const prisma = getTestPrisma();
+    const clock = new ManualClock(CLOCK_START);
+    const registry = createGenerationRegistry();
+    // A ModelPrice row for 'mock' makes the reservation NONZERO — proving the conservative full
+    // charge actually happened, rather than coincidentally matching an already-zero reservation
+    // (which would prove nothing; see the Fix 2 discrimination check in the final report).
+    await prisma.modelPrice.create({
+      data: {
+        provider: 'mock',
+        model: 'mock-default',
+        inputPricePerMillionMicros: 1_000_000n,
+        outputPricePerMillionMicros: 1_000_000n,
+        validFrom: new Date('2020-01-01T00:00:00.000Z'),
+      },
+    });
+    // Script's terminal 'completed' event carries no `usage` field at all — simulating the OpenAI
+    // Responses API's documented-as-possible "terminal event with no usage data" edge case
+    // (openAiProvider.ts's mapUsage now returns `undefined` for this, never an all-zero object).
+    const inner = new MockAIProvider({
+      delayMs: 1,
+      script: [{ type: 'started' }, { type: 'delta', text: 'Teilantwort' }, { type: 'completed', content: 'Teilantwort' }],
+    });
+    const provider = new SpyAIProvider(inner);
+
+    const { assistant, version } = await createPublishedAssistant(prisma, 'no-usage');
+    await createMember(prisma, 'nousage@example.com');
+    await seedGlobalBudget(prisma, 1_000_000_000n);
+    const user = await prisma.user.findUniqueOrThrow({ where: { email: 'nousage@example.com' } });
+    const conversation = await prisma.conversation.create({
+      data: { userId: user.id, assistantId: assistant.id, assistantVersionId: version.id },
+    });
+
+    const res = new FakeSseResponse();
+    const { req, logs } = createFakeRequest();
+
+    const promise = handleStreamMessage(
+      { prisma, clock, aiProvider: provider, registry },
+      {
+        req,
+        res: res as unknown as Response,
+        userId: user.id,
+        conversation,
+        body: { content: 'Wie viele Token wurden verbraucht?', idempotencyKey: randomUUID() },
+      },
+    );
+    registry.trackInFlight(promise);
+
+    await expect(promise).resolves.toBeUndefined();
+    await registry.waitForIdle();
+
+    expect(logs.some((l) => l.level === 'warn')).toBe(true);
+    expect(res.writes.some((w) => w.includes('event: message.completed'))).toBe(true);
+    expect(res.writes.some((w) => w.includes('event: usage.updated'))).toBe(false);
+
+    const generation = await prisma.generation.findFirstOrThrow({ where: { conversationId: conversation.id } });
+    expect(generation.status).toBe('COMPLETED');
+    expect(generation.inputTokens).toBeNull();
+    expect(generation.outputTokens).toBeNull();
+    expect(generation.cachedInputTokens).toBeNull();
+    // The conservative-charge discrimination: the full reservation was charged, not a laundered
+    // zero. reservedAmountMicros is nonzero because of the ModelPrice row seeded above.
+    expect(generation.reservedAmountMicros).toBeGreaterThan(0n);
+    expect(generation.estimatedCostMicros).toBe(generation.reservedAmountMicros);
   });
 });
 

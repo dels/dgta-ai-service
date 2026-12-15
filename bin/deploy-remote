@@ -315,6 +315,14 @@ ensure_postgres_and_backup_running() {
     fi
     if ! container_running "$BACKUP_CONTAINER"; then
         echo "==> starting backup (not currently running)"
+        # Created here (not left to Docker's own bind-mount
+        # auto-creation, which would default to 0755) so the host
+        # directory holding every pg_dump (member emails, session data,
+        # conversation content) is owner-only from its very first use —
+        # infra/backup.sh's own `umask 077` protects each file, this
+        # protects the directory listing itself.
+        mkdir -p backups
+        chmod 700 backups
         dc up -d backup
     fi
 }

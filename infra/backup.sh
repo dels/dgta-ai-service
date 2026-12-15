@@ -6,6 +6,12 @@
 
 set -eu
 
+# A pg_dump contains every row in the database — member emails, session
+# data, conversation content. Restrict permissions at creation time rather
+# than chmod-ing afterward (a crash between write and chmod would leave a
+# world/group-readable dump sitting on disk).
+umask 077
+
 timestamp=$(date +%Y%m%d_%H%M%S)
 outfile="/backups/backup_${timestamp}.sql.gz"
 

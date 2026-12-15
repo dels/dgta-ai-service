@@ -556,3 +556,36 @@ describe('DELETE /api/conversations/:id', () => {
     expect(secondDelete.status).toBe(404);
   });
 });
+
+describe('CSRF protection on a real conversations route (Fix 5 of the final whole-branch review, docs/decisions.md)', () => {
+  it('returns 403 (not 201) when POST /api/conversations is sent with a valid session but no CSRF token', async () => {
+    const { app, mailer } = buildApp();
+    await createPublishedAssistant(getTestPrisma(), 'dgta-assistant');
+    const member = await createActiveMemberSession(app, mailer, 'csrf-missing@test.local');
+
+    const res = await request(app)
+      .post('/api/conversations')
+      // Deliberately no `.set('X-CSRF-Token', ...)` — only the session cookie is present.
+      .set('Cookie', member.cookieHeader)
+      .send({ assistantSlug: 'dgta-assistant' });
+
+    expect(res.status).toBe(403);
+    expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
+    expect(await getTestPrisma().conversation.count()).toBe(0);
+  });
+
+  it('returns 403 when POST /api/conversations is sent with a valid session but a WRONG CSRF token', async () => {
+    const { app, mailer } = buildApp();
+    await createPublishedAssistant(getTestPrisma(), 'dgta-assistant');
+    const member = await createActiveMemberSession(app, mailer, 'csrf-wrong@test.local');
+
+    const res = await request(app)
+      .post('/api/conversations')
+      .set('Cookie', member.cookieHeader)
+      .set('X-CSRF-Token', 'not-the-real-token')
+      .send({ assistantSlug: 'dgta-assistant' });
+
+    expect(res.status).toBe(403);
+    expect(await getTestPrisma().conversation.count()).toBe(0);
+  });
+});

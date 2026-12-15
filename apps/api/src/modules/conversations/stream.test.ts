@@ -1025,6 +1025,85 @@ describe('idempotency replay disconnect handling (fix pass: Finding 2)', () => {
   });
 });
 
+describe('conversation ownership (IDOR): a different member must get 404, not 403 (Fix 5 of the final whole-branch review, docs/decisions.md)', () => {
+  it("POST /:id/messages/stream 404s for another member's conversation, without ever invoking the AI provider or creating a Generation", async () => {
+    const ctx = await setupTestServer();
+    try {
+      const { assistant, version } = await createPublishedAssistant(ctx.prisma, 'dgta-idor-stream');
+      await createMember(ctx.prisma, 'idor-owner@example.com');
+      await createMember(ctx.prisma, 'idor-attacker@example.com');
+      await seedGlobalBudget(ctx.prisma, 1_000_000_000n);
+      const attacker = await loginViaMagicLink(ctx.app, ctx.mailer, 'idor-attacker@example.com');
+      const ownerUser = await ctx.prisma.user.findUniqueOrThrow({ where: { email: 'idor-owner@example.com' } });
+      const conversation = await ctx.prisma.conversation.create({
+        data: { userId: ownerUser.id, assistantId: assistant.id, assistantVersionId: version.id },
+      });
+
+      const res = await fetch(`http://127.0.0.1:${ctx.port}/api/conversations/${conversation.id}/messages/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: attacker.cookieHeader,
+          'X-CSRF-Token': attacker.csrfToken,
+        },
+        body: JSON.stringify({ content: 'Versuchter Zugriff auf fremde Unterhaltung', idempotencyKey: randomUUID() }),
+      });
+
+      expect(res.status).toBe(404);
+      expect(res.headers.get('content-type')).toMatch(/application\/problem\+json/);
+      expect(ctx.provider.calls).toHaveLength(0);
+      expect(await ctx.prisma.generation.count({ where: { conversationId: conversation.id } })).toBe(0);
+      expect(await ctx.prisma.message.count({ where: { conversationId: conversation.id } })).toBe(0);
+    } finally {
+      await teardownTestServer(ctx);
+    }
+  });
+
+  it("POST /:id/cancel 404s for another member's conversation and has zero effect — the owner's own in-flight stream still completes normally", async () => {
+    const ctx = await setupTestServer({ providerDelayMs: 150 });
+    try {
+      const { assistant, version } = await createPublishedAssistant(ctx.prisma, 'dgta-idor-cancel');
+      await createMember(ctx.prisma, 'idor-cancel-owner@example.com');
+      await createMember(ctx.prisma, 'idor-cancel-attacker@example.com');
+      await seedGlobalBudget(ctx.prisma, 1_000_000_000n);
+      const owner = await loginViaMagicLink(ctx.app, ctx.mailer, 'idor-cancel-owner@example.com');
+      const attacker = await loginViaMagicLink(ctx.app, ctx.mailer, 'idor-cancel-attacker@example.com');
+      const ownerUser = await ctx.prisma.user.findUniqueOrThrow({ where: { email: 'idor-cancel-owner@example.com' } });
+      const conversation = await ctx.prisma.conversation.create({
+        data: { userId: ownerUser.id, assistantId: assistant.id, assistantVersionId: version.id },
+      });
+
+      const stream = postSse({
+        port: ctx.port,
+        path: `/api/conversations/${conversation.id}/messages/stream`,
+        body: { content: 'Eine langsame, legitime Anfrage', idempotencyKey: randomUUID() },
+        cookie: owner.cookieHeader,
+        csrfToken: owner.csrfToken,
+      });
+      await stream.waitFor(isMessageDelta);
+
+      const attackerCancelRes = await fetch(`http://127.0.0.1:${ctx.port}/api/conversations/${conversation.id}/cancel`, {
+        method: 'POST',
+        headers: { Cookie: attacker.cookieHeader, 'X-CSRF-Token': attacker.csrfToken, 'Content-Type': 'application/json' },
+      });
+      expect(attackerCancelRes.status).toBe(404);
+
+      // The defining property: the attacker's 404 must have had ZERO effect — the owner's own
+      // in-flight stream completes exactly as if the attacker's request never happened, rather
+      // than merely returning the right status code while still cancelling it underneath.
+      await stream.finished;
+      expect(await stream.statusCode).toBe(200);
+      expect(stream.events.some((e) => e.type === 'message.completed')).toBe(true);
+      expect(stream.events.some((e) => e.type === 'message.cancelled')).toBe(false);
+
+      const generation = await ctx.prisma.generation.findFirstOrThrow({ where: { conversationId: conversation.id } });
+      expect(generation.status).toBe('COMPLETED');
+    } finally {
+      await teardownTestServer(ctx);
+    }
+  });
+});
+
 describe('GenerationRegistry.abortAll (Fix 4: ordinary shutdown must actually drain in-flight generations)', () => {
   it('aborts every currently-registered AbortController', () => {
     const registry = createGenerationRegistry();

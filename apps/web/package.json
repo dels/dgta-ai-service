@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.typecheck.json --noEmit",
-    "lint": "eslint .",
+    "lint": "oxlint . -c ../../.oxlintrc.json --type-aware",
     "test": "vitest run",
     "test:e2e": "playwright test"
   },

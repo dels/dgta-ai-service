@@ -19,6 +19,19 @@ import { ProblemDetailsError } from '../../lib/errors.js';
  * docs/superpowers/specs/2026-12-15-blue-green-deploy-and-monitoring-design.md's
  * Phase 2), and what Phase 3's Prometheus scrape later exposes as
  * `build_info{revision=...}`.
+ *
+ * A bare git commit hash isn't sensitive on its own, but an automated
+ * review still flagged exposing it on an unauthenticated endpoint as worth
+ * justifying rather than silently accepting — recorded here: in this
+ * project's real deployment topology, `/health/*` is NOT reachable by any
+ * external client at all. The `api` container never publishes a host port
+ * (Phase 2's design: `docker exec`-only health checks during a deploy), and
+ * `apps/web/nginx.conf.template` — the only reverse-proxy path that ever
+ * reaches `api` — proxies `/api/*` only; it has no `/health` location block,
+ * so a public request to `/health/live` falls through to the SPA fallback
+ * (serving `index.html`) and never reaches this router at all. If that
+ * topology ever changes (e.g. `/health` becomes reachable through a public
+ * proxy path), revisit whether `revision` belongs on these bodies at all.
  */
 export function createHealthRouter(deps: { prisma: PrismaClient; gitHash: string }): Router {
   const router = Router();

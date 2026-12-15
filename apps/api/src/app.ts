@@ -99,12 +99,12 @@ export function createApp(deps: {
   // logging) depends on this being exactly right. Too few hops trusted
   // collapses every member behind the proxy chain onto one shared
   // rate-limit bucket (the bug this exists to fix); too many trusted lets
-  // a client's own forged X-Forwarded-For entries masquerade as trusted
-  // proxy hops. This guarantee holds ONLY if the outermost (public-facing)
-  // hop resets X-Forwarded-For to just its own address rather than
-  // appending to whatever the client sent — see env.ts's own comment on
-  // TRUSTED_PROXY_HOPS for the full chain-of-trust reasoning and why the
-  // correct number is the total hop count, not one less.
+  // a value that CAN be client-influenced resolve as "the client" instead.
+  // A forged X-Forwarded-For PREFIX is harmless as long as this count is
+  // exact (proxy-addr only ever looks this many entries in from the
+  // right) — see env.ts's own comment on TRUSTED_PROXY_HOPS for the full
+  // reasoning, verified empirically, and why the correct number is the
+  // total hop count, not one less.
   app.set('trust proxy', env.trustedProxyHops);
 
   // Task 13 revisited this now that apps/web's real Vite/Tailwind build
@@ -222,7 +222,7 @@ export function createApp(deps: {
   app.use(express.json({ limit: '256kb' }));
   app.use(createHttpLogger(logger));
 
-  app.use('/health', createHealthRouter({ prisma, gitHash: env.gitHash }));
+  app.use('/health', createHealthRouter({ prisma, gitHash: env.gitHash, generationRegistry }));
 
   // Mounted only under /api: sessionMiddleware does nothing (no DB call)
   // when no session cookie is present, but /health must stay reachable

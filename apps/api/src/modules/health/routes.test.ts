@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { createApp } from '../../app.js';
 import { ManualClock } from '../../lib/clock.js';
 import { testEnv } from '../../test/testEnv.js';
+import { createGenerationRegistry } from '../conversations/streamService.js';
 
 function fakePrisma(overrides: Partial<{ $queryRaw: () => Promise<unknown> }> = {}): PrismaClient {
   return {
@@ -42,6 +43,30 @@ describe('health routes', () => {
     const ready = await request(app).get('/health/ready');
     expect(live.body).toMatchObject({ revision: 'a1b2c3d4' });
     expect(ready.body).toMatchObject({ revision: 'a1b2c3d4' });
+  });
+
+  it('GET /health/live reports 0 activeGenerations for a fresh registry', async () => {
+    const app = createApp({ env: testEnv(), clock: new ManualClock(new Date()), prisma: fakePrisma() });
+    const res = await request(app).get('/health/live');
+    expect(res.body).toMatchObject({ activeGenerations: 0 });
+  });
+
+  it('GET /health/live reports the real in-flight count from the shared GenerationRegistry', async () => {
+    const generationRegistry = createGenerationRegistry();
+    const app = createApp({
+      env: testEnv(),
+      clock: new ManualClock(new Date()),
+      prisma: fakePrisma(),
+      generationRegistry,
+    });
+    let resolve!: () => void;
+    generationRegistry.trackInFlight(new Promise<void>((r) => { resolve = r; }));
+
+    const res = await request(app).get('/health/live');
+    expect(res.body).toMatchObject({ activeGenerations: 1 });
+
+    resolve();
+    await generationRegistry.waitForIdle();
   });
 
   it('GET /health/ready returns 503 with a problem-details body when the database is unreachable, without leaking the underlying error', async () => {

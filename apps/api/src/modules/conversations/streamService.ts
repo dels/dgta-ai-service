@@ -141,6 +141,20 @@ export interface GenerationRegistry {
    * DOES get a chance (a clean shutdown) and previously didn't take it.
    */
   abortAll(): void;
+  /**
+   * Count of currently in-flight generations (`inFlight`'s size — not `controllers`', which can
+   * briefly include a registered-but-not-yet-tracked generation; see `trackInFlight`'s own call
+   * site in routes.ts for why those two collections aren't always in lockstep). Added for Phase
+   * 2's blue-green deploy (see
+   * docs/superpowers/specs/2026-12-15-blue-green-deploy-and-monitoring-design.md): a VOLUNTARY
+   * deploy chooses *when* to retire the old slot, unlike an unplanned SIGTERM — so instead of
+   * immediately aborting every in-flight generation (this registry's existing `abortAll()`
+   * behavior, an accepted trade-off for an ORDINARY unplanned shutdown per
+   * docs/follow-ups.md's "Operational consequence of Fix 4"), the deploy script polls this count
+   * on the OLD slot via `/health/live` and waits for it to reach 0 (bounded by a timeout) before
+   * stopping it — so a deploy no longer cancels and fully charges every member mid-reply.
+   */
+  activeCount(): number;
 }
 
 export function createGenerationRegistry(): GenerationRegistry {
@@ -195,6 +209,9 @@ export function createGenerationRegistry(): GenerationRegistry {
       for (const controller of controllers.values()) {
         controller.abort();
       }
+    },
+    activeCount() {
+      return inFlight.size;
     },
   };
 }

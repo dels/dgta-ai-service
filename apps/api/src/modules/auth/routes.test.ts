@@ -202,11 +202,9 @@ describe('POST /api/auth/magic-link', () => {
   it('honors TRUSTED_PROXY_HOPS when resolving the client IP for rate limiting: the real (leftmost) client IP is what gets limited, not the internal proxy hops appended after it', async () => {
     // Simulates the real chain this app expects in production: the
     // outermost (public-facing) host nginx hop resets X-Forwarded-For to
-    // just the true client IP (see
-    // infra/host-nginx-reference/dgta.location.conf.example's own comment,
-    // Phase 2), then each of the two remaining hops (edge, web's nginx)
-    // appends its own address — 3 total reverse-proxy hops between the
-    // true client and this process (host nginx + edge + web), matching
+    // host nginx (the outermost, public-facing hop), then edge, then web's
+    // nginx each append their own address — 3 total reverse-proxy hops
+    // between the true client and this process, matching
     // TRUSTED_PROXY_HOPS=3 below. Verified empirically (not assumed) that
     // Express's `trust proxy` counts the DIRECT TCP peer (here: the test
     // harness's own connection, standing in for web's nginx) as the
@@ -242,6 +240,36 @@ describe('POST /api/auth/magic-link', () => {
       .set('X-Forwarded-For', xffFor('203.0.113.200'))
       .send({ email: 'trust-proxy-fresh-client@test.local' });
     expect(freshClient.status).toBe(202);
+  });
+
+  it('is not fooled by a client-forged leading X-Forwarded-For entry: a forged prefix beyond the trusted hop count is ignored, not treated as the client', async () => {
+    const app = createApp({
+      env: testEnv({ TRUSTED_PROXY_HOPS: '3' }),
+      clock: new ManualClock(new Date('2026-01-01T00:00:00Z')),
+      prisma: getTestPrisma(),
+      mailer: fakeMailer(),
+    });
+    // A real client ("203.0.113.9") who tries to forge a spoofed leading
+    // entry ("9.9.9.9") before the chain still ends up correctly resolved
+    // to their own real IP: proxy-addr walks in exactly TRUSTED_PROXY_HOPS
+    // entries from the right and stops there, so the forged prefix just
+    // sits unused beyond that boundary. If this ever resolved to "9.9.9.9"
+    // instead, a single attacker could mint an unlimited number of
+    // independent rate-limit buckets for themselves.
+    const forgedXff = '9.9.9.9, 203.0.113.9, 10.0.0.1, 10.0.0.2';
+
+    for (let i = 0; i < MAGIC_LINK_RATE_LIMIT_MAX; i += 1) {
+      const res = await request(app)
+        .post('/api/auth/magic-link')
+        .set('X-Forwarded-For', forgedXff)
+        .send({ email: `trust-proxy-forged-${i}@test.local` });
+      expect(res.status).toBe(202);
+    }
+    const tripped = await request(app)
+      .post('/api/auth/magic-link')
+      .set('X-Forwarded-For', forgedXff)
+      .send({ email: `trust-proxy-forged-${MAGIC_LINK_RATE_LIMIT_MAX}@test.local` });
+    expect(tripped.status).toBe(429);
   });
 
   it('writes an AuditLog row with a hashed (not raw) email and IP for every attempt, timestamped from the injected Clock', async () => {

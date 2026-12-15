@@ -93,13 +93,22 @@ const envSchema = z
     // modules/auth/routes.test.ts's "honors TRUSTED_PROXY_HOPS..." test for
     // the worked example this was verified against.
     //
-    // This guarantee holds ONLY if the outermost (public-facing) hop
-    // RESETS X-Forwarded-For to just its own `$remote_addr` rather than
-    // appending to whatever a client sent — see
-    // infra/host-nginx-reference/dgta.location.conf.example's own comment on
-    // this (Phase 2) for why: without that reset, a client could prepend
-    // forged entries that this numeric trust count would still peel from
-    // the wrong end, making the "trusted" client IP attacker-controlled.
+    // A client-forged X-Forwarded-For prefix is harmless as long as this
+    // count is EXACT: Express/proxy-addr walks in from the right (nearest
+    // the server) exactly this many entries and stops there, so anything a
+    // client prepends further left just sits unused beyond that boundary —
+    // confirmed empirically (`XFF: "9.9.9.9, <real-client>, <hop>, <hop>"`
+    // with this set to 3 still resolves to `<real-client>`, never `9.9.9.9`;
+    // see routes.test.ts's "...even with a forged leading entry" test case).
+    // The real danger is the opposite — OVER-trusting: if any hop in the
+    // real chain (host nginx, edge, or web's nginx —
+    // apps/web/nginx.conf.template) is ever misconfigured to NOT append its
+    // own `$remote_addr` via `$proxy_add_x_forwarded_for`, the chain is
+    // effectively one entry shorter than this count assumes, and the number
+    // then walks one step too far left — onto a value that CAN be
+    // client-influenced. This value must always equal the number of hops
+    // that are GUARANTEED to each append exactly one real entry, never more
+    // than that.
     TRUSTED_PROXY_HOPS: z.coerce.number().int().min(0).default(0),
 
     // --- Deploy metadata ---

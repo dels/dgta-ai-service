@@ -1,6 +1,7 @@
 import type { PrismaClient } from '@prisma/client';
 import { Router } from 'express';
 import { ProblemDetailsError } from '../../lib/errors.js';
+import type { GenerationRegistry } from '../conversations/streamService.js';
 
 /**
  * Health endpoints are mounted with no auth (checked by load balancers /
@@ -32,12 +33,26 @@ import { ProblemDetailsError } from '../../lib/errors.js';
  * (serving `index.html`) and never reaches this router at all. If that
  * topology ever changes (e.g. `/health` becomes reachable through a public
  * proxy path), revisit whether `revision` belongs on these bodies at all.
+ *
+ * `/health/live` also reports `activeGenerations` (`GenerationRegistry.activeCount()` —
+ * streamService.ts): the blue-green deploy script (Phase 2) polls this on the OLD slot before
+ * retiring it, so a voluntary deploy can wait for in-flight AI replies to finish naturally
+ * instead of immediately aborting them the way an ordinary unplanned SIGTERM does (see
+ * streamService.ts's own comment on `activeCount` for the full reasoning).
  */
-export function createHealthRouter(deps: { prisma: PrismaClient; gitHash: string }): Router {
+export function createHealthRouter(deps: {
+  prisma: PrismaClient;
+  gitHash: string;
+  generationRegistry: GenerationRegistry;
+}): Router {
   const router = Router();
 
   router.get('/live', (_req, res) => {
-    res.status(200).json({ status: 'ok', revision: deps.gitHash });
+    res.status(200).json({
+      status: 'ok',
+      revision: deps.gitHash,
+      activeGenerations: deps.generationRegistry.activeCount(),
+    });
   });
 
   router.get('/ready', (req, res, next) => {

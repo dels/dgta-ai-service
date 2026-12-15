@@ -1,0 +1,35 @@
+# Rendered by the nginx-unprivileged base image's own entrypoint
+# (envsubst-on-templates) at container start — standard for this single
+# container, unlike the production `edge` container Phase 2 introduces,
+# which deliberately bypasses that same auto-render (see Phase 2's design).
+#
+# API_UPSTREAM_HOST lets a blue-green slot's web container reach ITS OWN
+# matching api container by name (e.g. `api-blue`), not whatever the bare
+# "api" compose service name currently resolves to mid-deploy — see
+# apps/web/Dockerfile's default and Phase 2's deploy script.
+server {
+    listen 8080;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    location /api/ {
+        proxy_pass http://${API_UPSTREAM_HOST}:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # This app streams AI replies over SSE through this exact path
+        # (browser -> this proxy -> api) — buffering or a short read
+        # timeout here would both break streaming and have nginx silently
+        # cut a long-lived reply short.
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+    }
+
+    location / {
+        try_files $uri /index.html;
+    }
+}

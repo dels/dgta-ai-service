@@ -1,0 +1,25 @@
+# Shared .dockerignore for apps/api/Dockerfile and apps/web/Dockerfile —
+# both build with the repo root as context (needed to reach packages/shared
+# and the workspace lockfile), so this file applies to both builds.
+node_modules
+**/node_modules
+dist
+**/dist
+build
+**/build
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+compose.override.yaml
+*.log
+coverage
+**/coverage
+playwright-report
+test-results
+.DS_Store
+.git
+.remember
+.superpowers
+docs
+init.md

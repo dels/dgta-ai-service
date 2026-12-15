@@ -1,0 +1,218 @@
+#!/bin/sh
+# build-images - build dgta-ai-service's production Docker images
+# (apps/api/Dockerfile, apps/web/Dockerfile) and smoke-test them together.
+#
+# Builds both images with GIT_HASH baked in (so the live revision checks
+# Phase 2's blue-green deploy relies on actually have something real to
+# compare against), then runs them networked together exactly the way
+# compose.production.yaml will — api reaching Postgres, web's nginx
+# reverse-proxying /api/* to api by container name — and asserts:
+#   - the api container's /health/live and /health/ready both report ok
+#   - the web container serves its SPA, including the SPA fallback route
+#   - the web container's /version.json carries the exact GIT_HASH built
+#   - web's /api/* proxy actually reaches the api container (a real
+#     app-level response, not a connection/proxy error)
+#
+# This is the automated version of the manual verification done while
+# designing apps/api/Dockerfile and apps/web/Dockerfile (see
+# docs/superpowers/plans/2026-12-15-phase-0-containerization.md) - it
+# exists so that verification is repeatable instead of a one-off.
+#
+# USAGE
+#     bin/build-images
+#     bin/build-images --help
+#     bin/build-images --tag v123
+#
+# OPTIONS
+#     -h, --help      Show this help and exit.
+#     --tag <tag>     Tag to build both images with (default: local).
+#                     Images are tagged dgta-api:<tag> and dgta-web:<tag>.
+#
+# WHAT IT DOES
+#     1. bin/dev-up (idempotent - starts/validates local Postgres)
+#     2. docker build -f apps/api/Dockerfile -t dgta-api:<tag> --build-arg
+#        GIT_HASH=<current commit> .
+#     3. docker build -f apps/web/Dockerfile -t dgta-web:<tag> --build-arg
+#        GIT_HASH=<current commit> .
+#     4. Runs both containers on a throwaway Docker network, asserts the
+#        checks listed above, then removes the containers and network
+#        (even on failure).
+#
+# EXIT STATUS
+#     0   both images built and every check passed
+#     1   a build or an assertion failed (message says which)
+#
+# This is run as part of `pnpm test:scripts` (see package.json: that run
+# covers only this script's own argument handling, via mocks - not a real
+# Docker build), or directly as shown above.
+
+set -eu
+
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
+
+print_help() {
+    cat <<'EOF'
+build-images - build and smoke-test the production Docker images
+
+USAGE
+    bin/build-images
+    bin/build-images --help
+    bin/build-images --tag v123
+
+OPTIONS
+    -h, --help      Show this help and exit.
+    --tag <tag>     Tag to build both images with (default: local).
+
+WHAT IT DOES
+    1. bin/dev-up (starts/validates local Postgres)
+    2. Builds dgta-api:<tag> and dgta-web:<tag> with GIT_HASH baked in
+    3. Runs both together on a throwaway network and asserts:
+       - api's /health/live and /health/ready both report ok
+       - web serves its SPA (including the SPA fallback route)
+       - web's /version.json carries the exact GIT_HASH just built
+       - web's /api/* proxy reaches the api container
+    4. Always tears down the containers/network afterwards.
+EOF
+}
+
+tag="local"
+for arg in "$@"; do
+    if [ "$arg" = "-h" ] || [ "$arg" = "--help" ]; then
+        print_help
+        exit 0
+    fi
+done
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --tag)
+            [ $# -ge 2 ] || { echo "build-images: --tag requires a value." >&2; exit 1; }
+            tag="$2"
+            shift 2
+            ;;
+        *)
+            echo "build-images: unknown option: $1" >&2
+            echo "Run 'bin/build-images --help' for usage." >&2
+            exit 1
+            ;;
+    esac
+done
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo "build-images: docker is required but was not found on PATH." >&2
+    exit 1
+fi
+
+if [ ! -f "$repo_root/.env" ]; then
+    echo "build-images: no .env found at repo root. Run 'bin/init-env' first." >&2
+    exit 1
+fi
+
+db_port=$(awk -F= '/^DB_PORT=/{print $2; exit}' "$repo_root/.env")
+db_port=${db_port:-55432}
+
+"$script_dir/dev-up"
+
+git_hash=$(git -C "$repo_root" rev-parse HEAD)
+echo "Building dgta-api:$tag (GIT_HASH=$git_hash)..."
+docker build -f "$repo_root/apps/api/Dockerfile" -t "dgta-api:$tag" \
+    --build-arg "GIT_HASH=$git_hash" "$repo_root"
+
+echo "Building dgta-web:$tag (GIT_HASH=$git_hash)..."
+docker build -f "$repo_root/apps/web/Dockerfile" -t "dgta-web:$tag" \
+    --build-arg "GIT_HASH=$git_hash" "$repo_root"
+
+network="dgta-build-images-$$"
+api_container="dgta-build-images-api-$$"
+web_container="dgta-build-images-web-$$"
+
+cleanup() {
+    docker rm -f "$api_container" "$web_container" >/dev/null 2>&1 || true
+    docker network rm "$network" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+echo "Starting a throwaway network to smoke-test both images together..."
+docker network create "$network" >/dev/null
+
+# host.docker.internal reaches the HOST's bound Postgres port - works out of
+# the box on Docker Desktop (macOS/Windows); --add-host below makes it work
+# on plain Linux Docker Engine too (harmless no-op where it already
+# resolves). This sidesteps needing to know/guess bin/dev-up's own compose
+# project network name.
+docker run -d --name "$api_container" --network "$network" --network-alias api \
+    --add-host "host.docker.internal:host-gateway" \
+    -e NODE_ENV=production \
+    -e PORT=3000 \
+    -e APP_URL=https://dgta.example \
+    -e "DATABASE_URL=postgresql://dgta:dgta@host.docker.internal:${db_port}/dgta_ai_service" \
+    -e SESSION_SECRET="$(openssl rand -hex 32)" \
+    -e AI_PROVIDER=mock \
+    -e AUTH_MODE=magic-link \
+    -e SMTP_HOST=localhost -e SMTP_PORT=1025 -e SMTP_FROM=no-reply@dgta.example \
+    -e INITIAL_ADMIN_EMAIL=admin@dgta.example \
+    "dgta-api:$tag" >/dev/null
+
+docker run -d --name "$web_container" --network "$network" \
+    "dgta-web:$tag" >/dev/null
+
+echo "Waiting for the api container to become healthy..."
+attempt=0
+until docker exec "$api_container" wget -q --spider http://127.0.0.1:3000/health/live 2>/dev/null; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 20 ]; then
+        echo "build-images: api never became healthy. Logs:" >&2
+        docker logs "$api_container" >&2 || true
+        exit 1
+    fi
+    sleep 1
+done
+
+ready_body=$(docker exec "$api_container" wget -qO- http://127.0.0.1:3000/health/ready)
+case "$ready_body" in
+    *'"status":"ok"'*) ;;
+    *)
+        echo "build-images: api's /health/ready did not report ok. Got: $ready_body" >&2
+        exit 1
+        ;;
+esac
+
+version_body=$(docker exec "$web_container" wget -qO- http://127.0.0.1:8080/version.json)
+case "$version_body" in
+    *"\"hash\":\"$git_hash\""*) ;;
+    *)
+        echo "build-images: web's /version.json did not carry the expected GIT_HASH ($git_hash). Got: $version_body" >&2
+        exit 1
+        ;;
+esac
+
+index_body=$(docker exec "$web_container" wget -qO- http://127.0.0.1:8080/)
+case "$index_body" in
+    *'<div id="root">'*) ;;
+    *)
+        echo "build-images: web did not serve the expected SPA shell at /." >&2
+        exit 1
+        ;;
+esac
+
+fallback_body=$(docker exec "$web_container" wget -qO- http://127.0.0.1:8080/some/deep/route)
+case "$fallback_body" in
+    *'<div id="root">'*) ;;
+    *)
+        echo "build-images: web's SPA fallback route did not serve index.html." >&2
+        exit 1
+        ;;
+esac
+
+# A real app-level response (even an error one) through the proxy proves
+# web's nginx reached the api container by name - a wrong upstream would
+# instead produce nginx's own 502/504, not this app's JSON body.
+proxy_status=$(docker exec "$web_container" wget -qS -O /dev/null http://127.0.0.1:8080/api/assistants 2>&1 | awk '/^ *HTTP\//{print $2; exit}')
+if [ "$proxy_status" = "502" ] || [ "$proxy_status" = "504" ] || [ -z "$proxy_status" ]; then
+    echo "build-images: web's /api/* proxy did not reach the api container (status: ${proxy_status:-none})." >&2
+    exit 1
+fi
+
+echo ""
+echo "All checks passed: dgta-api:$tag and dgta-web:$tag (GIT_HASH=$git_hash)"

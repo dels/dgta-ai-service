@@ -80,3 +80,30 @@ every local test run shares `127.0.0.1`. Running this e2e suite repeatedly in a 
 running it right before/after manual testing against the same local dev stack — can exhaust that
 limit and turn a real rate-limit rejection into a confusing failure. If you hit this, wait for the
 window to clear (up to ~15 minutes) or inspect `AuditLog` directly to see how much budget is left.
+
+## Production images
+
+`apps/api/Dockerfile` and `apps/web/Dockerfile` build this app's two production images. Both use
+the **repo root** as their build context (not their own `apps/*` directory) — they need
+`packages/shared`'s source and the workspace lockfile:
+
+```sh
+docker build -f apps/api/Dockerfile -t dgta-api:local --build-arg GIT_HASH="$(git rev-parse HEAD)" .
+docker build -f apps/web/Dockerfile -t dgta-web:local --build-arg GIT_HASH="$(git rev-parse HEAD)" .
+```
+
+`bin/build-images` builds both with the current commit's hash and smoke-tests them together
+(api's health endpoints, web's SPA + its `/api/*` reverse proxy to api, and that web's
+`version.json` carries the exact hash just built):
+
+```sh
+bin/build-images                # builds + smoke-tests both images, tagged :local
+bin/build-images --tag v123     # same, with a custom tag
+bin/build-images --help
+```
+
+This is the first of four planned deployment phases (containerize → app readiness → blue-green
+deploy → monitoring) — see
+`docs/superpowers/specs/2026-12-15-blue-green-deploy-and-monitoring-design.md` for the full design
+and `docs/superpowers/plans/2026-12-15-phase-0-containerization.md` for this phase's plan. There is
+no production `compose.yaml`/deploy script yet — that's Phase 2's job.

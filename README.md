@@ -20,8 +20,9 @@ known, deliberately-deferred gaps.
 
 ```sh
 bin/init-env                                                  # generate .env (prompts for INITIAL_ADMIN_EMAIL / SMTP_FROM)
+pnpm install                                                   # before bin/dev-up: its test-DB migration step needs apps/api/node_modules populated
 bin/dev-up                                                     # docker compose up -d postgres mailpit, create+migrate the test DB
-pnpm install
+pnpm --filter @dgta/shared build                                # apps/api and apps/web both import @dgta/shared's built dist/, not its source
 pnpm --filter @dgta/api exec prisma migrate deploy             # apply migrations to the main dev database
 pnpm --filter @dgta/api exec tsx prisma/seed.ts                 # seed an initial admin + a published mock assistant
 pnpm dev                                                        # runs apps/api, apps/web, and packages/shared's build watch together
@@ -35,11 +36,20 @@ does.
 
 ## Running the tests
 
+`packages/shared` must be built at least once before `apps/api`/`apps/web`'s own tests or
+typecheck can resolve `@dgta/shared` (both depend on its `dist/`, which is gitignored and not
+rebuilt automatically by `pnpm -r test`/`typecheck` on their own):
+
 ```sh
+pnpm --filter @dgta/shared build
 pnpm -r test                                                    # unit/integration tests across every package
 pnpm -r typecheck
 pnpm -r lint
 ```
+
+Re-run `pnpm --filter @dgta/shared build` any time you change something under
+`packages/shared/src` and only then run `apps/api`/`apps/web`'s tests directly (rather than
+through `pnpm dev`, which keeps it rebuilt automatically via its own watch mode).
 
 ### End-to-end tests
 

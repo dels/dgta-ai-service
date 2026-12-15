@@ -59,3 +59,48 @@ reopen the exact account-confusion path (an attacker registering an unverified a
 before the real owner ever logs in) this check exists to close. The practical cost is that this
 app cannot (yet) integrate with an IdP that omits `email_verified` entirely; closing that gap
 needs its own explicit configuration decision, tracked in `docs/follow-ups.md`.
+
+## Plan 1 final whole-branch review: what each numbered fix changed
+
+A final, whole-branch review (covering all 44 Plan-1 commits together, after every individual
+task had already been reviewed and approved) found several cross-module issues no single task's
+reviewer could see. Code comments and test names across the codebase cite these by number
+("Fix N of the final whole-branch review") — this section is the index those citations point at.
+
+1. **Provider-identity guard.** `AIProvider` (`apps/api/src/modules/ai/aiProvider.ts`) gained a
+   `readonly id: 'mock' | 'openai'`. `streamService.ts`'s `handleStreamMessage` now fails closed
+   (500) if `AssistantVersion.provider` (a DB string) doesn't match the real, wired provider's
+   `id` — closing a live budget-bypass: a seeded `'mock'` assistant row combined with
+   `AI_PROVIDER=openai` previously reserved 0 micros while the real OpenAI provider still spent
+   real money. **Operator consequence**: switching `AI_PROVIDER` to `openai` now requires also
+   updating every affected `AssistantVersion.provider`/`.model` by hand (no admin UI exists yet —
+   see `docs/follow-ups.md`), or every message on that assistant 500s.
+2. **Honest "unknown usage."** `AIStreamEvent`'s `completed.usage` field is now optional;
+   `openAiProvider.ts`'s `mapUsage` returns `undefined` (never an all-zero object) when the
+   Responses API's terminal event carries no usage data, so `budgetService.ts`'s existing
+   conservative full-reservation-charge safety net actually engages instead of being silently
+   bypassed by a laundered zero.
+3. **OIDC `email_verified` + magic-link route gating.** See this file's own `email_verified`
+   section above for the policy. Separately, `AuthRouterDeps.magicLinkStrategy` is now optional,
+   and `app.ts` only passes it when `env.authMode !== 'oidc'` — magic-link's routes 404 in oidc
+   mode instead of staying reachable regardless of the configured mode. **Operator consequence**:
+   with `AUTH_MODE=oidc`, the seeded admin (created via magic-link's allow-list model) has no
+   login path at all until they also complete a first OIDC login under the SAME email — and that
+   first OIDC login will itself fail (401) unless the IdP's `email_verified` claim is exactly
+   `true` for that email. If the organization's real IdP never emits this claim, OIDC login is
+   unusable under this fail-closed policy until the escape hatch noted above exists.
+4. **Drain in-flight generations on ordinary shutdown.** `GenerationRegistry` gained `abortAll()`;
+   `server.ts` constructs one explicit instance shared by `createApp` and
+   `createGracefulShutdown`; shutdown now aborts and awaits every in-flight generation (bounded by
+   the existing drain timeout) before exiting, instead of force-closing connections out from under
+   them. Does not touch the separate, still-open orphan-reaper gap for an actual process crash.
+5. **IDOR/CSRF test coverage.** No production-code change — added the missing direct tests for
+   `POST /:id/messages/stream` and `POST /:id/cancel` (different member → 404) and for CSRF
+   enforcement on a real conversations route, matching every other route's existing coverage.
+6. **This file and `docs/follow-ups.md`.** Created so design reasoning and deferred items survive
+   this worktree's cleanup (see this file's own intro).
+7. **`README.md`.** A minimal quick-start, created because none existed.
+8. **OIDC/SSO entry point in the web UI.** A new unauthenticated `GET /api/auth/config` lets the
+   SPA's `LoginPage` render the right login option(s) for the server's actual current `AUTH_MODE`
+   (magic-link form, SSO button, or neither while loading/on error) instead of only ever showing
+   the magic-link form.

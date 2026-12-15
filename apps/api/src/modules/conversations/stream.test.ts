@@ -1025,6 +1025,29 @@ describe('idempotency replay disconnect handling (fix pass: Finding 2)', () => {
   });
 });
 
+describe('GenerationRegistry.abortAll (Fix 4: ordinary shutdown must actually drain in-flight generations)', () => {
+  it('aborts every currently-registered AbortController', () => {
+    const registry = createGenerationRegistry();
+    const a = new AbortController();
+    const b = new AbortController();
+    registry.register('gen-a', a);
+    registry.register('gen-b', b);
+
+    expect(a.signal.aborted).toBe(false);
+    expect(b.signal.aborted).toBe(false);
+
+    registry.abortAll();
+
+    expect(a.signal.aborted).toBe(true);
+    expect(b.signal.aborted).toBe(true);
+  });
+
+  it('is a no-op when nothing is registered', () => {
+    const registry = createGenerationRegistry();
+    expect(() => registry.abortAll()).not.toThrow();
+  });
+});
+
 describe('AI provider identity guard (Fix 1: assistantVersion.provider must match the wired AIProvider.id)', () => {
   it('rejects with 500 and reserves nothing when the assistant is seeded for "mock" but the real wired provider reports a different id', async () => {
     // A real GLOBAL budget row IS seeded here (unlike the other early-rejection tests) — this

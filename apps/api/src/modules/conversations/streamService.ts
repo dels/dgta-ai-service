@@ -85,12 +85,17 @@ import { checkRateLimit } from '../usage/rateLimitService.js';
  * ever runs as more than one process/instance, a `/cancel` request can land on a DIFFERENT
  * instance than the one actually running the stream, and has no way to reach across processes to
  * abort it — Plan 3's follow-up is Postgres `LISTEN`/`NOTIFY` instead of this in-process map.
- * Relatedly: a process crash, or a graceful-shutdown drain timeout, mid-stream leaves that
- * generation's `Generation`/`UsageReservation` rows `RUNNING`/`OPEN` forever — no sweeper/reaper
- * job exists in this plan to reconcile an orphaned reservation, so (combined with the spec's
- * `maxConcurrentGenerationsPerMember: 1` default) a member whose single in-flight generation is
- * orphaned this way is locked out of starting a new one until an operator manually intervenes.
- * Flagged as a real, open gap — not addressed by this task.
+ * Relatedly: a process CRASH mid-stream leaves that generation's `Generation`/`UsageReservation`
+ * rows `RUNNING`/`OPEN` forever — no sweeper/reaper job exists in this plan to reconcile an
+ * orphaned reservation, so (combined with the spec's `maxConcurrentGenerationsPerMember: 1`
+ * default) a member whose single in-flight generation is orphaned this way is locked out of
+ * starting a new one until an operator manually intervenes. Flagged as a real, open gap — not
+ * addressed by this task, and intentionally NOT fixed by Fix 4 of the final whole-branch review
+ * (docs/decisions.md), which only covers the different, fully-recoverable case of an ORDINARY,
+ * controlled shutdown (SIGTERM, `tsx watch`'s reload, Ctrl-C): `GenerationRegistry.abortAll()`
+ * (above) plus `gracefulShutdown.ts` awaiting `waitForIdle()` now ensures every in-flight
+ * generation is actually aborted and settled/persisted BEFORE the process exits in that case, so
+ * it no longer needs the crash-only reaper at all.
  */
 
 // --- Rate limit / concurrency constants -------------------------------------------------------
@@ -125,6 +130,17 @@ export interface GenerationRegistry {
    * previous test (a documented flakiness root-cause this task was specifically warned about). */
   trackInFlight(promise: Promise<unknown>): void;
   waitForIdle(): Promise<void>;
+  /**
+   * Aborts every currently-registered `AbortController` — used by `gracefulShutdown.ts` so an
+   * ordinary, controlled shutdown (SIGTERM, `tsx watch`'s reload, Ctrl-C) actually drains
+   * in-flight generations instead of leaving them `RUNNING` forever once the drain timeout force-
+   * closes the HTTP connections out from under them (Fix 4 of the final whole-branch review,
+   * docs/decisions.md). Deliberately NOT the same thing as the orphan-generation-reaper gap
+   * tracked in docs/follow-ups.md for an actual process *crash* — that gap is about a case this
+   * process has no chance to react to at all; this method only covers the case where the process
+   * DOES get a chance (a clean shutdown) and previously didn't take it.
+   */
+  abortAll(): void;
 }
 
 export function createGenerationRegistry(): GenerationRegistry {
@@ -149,6 +165,11 @@ export function createGenerationRegistry(): GenerationRegistry {
     },
     async waitForIdle() {
       await Promise.allSettled([...inFlight]);
+    },
+    abortAll() {
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
     },
   };
 }

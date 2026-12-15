@@ -39,6 +39,7 @@ const { SystemClock } = await import('./lib/clock.js');
 const { createLogger } = await import('./lib/logger.js');
 const { createGracefulShutdown } = await import('./lib/gracefulShutdown.js');
 const { attachListenErrorHandler } = await import('./lib/listenErrorHandling.js');
+const { createGenerationRegistry } = await import('./modules/conversations/streamService.js');
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -76,7 +77,20 @@ if (env.authMode === 'oidc') {
   await oidcStrategy.init();
 }
 
-const app = createApp({ env, clock, prisma, ...(oidcStrategy !== undefined ? { oidcStrategy } : {}) });
+// Constructed explicitly here (same pattern as `oidcStrategy` above) rather than left to
+// createApp's internal default: this instance must also be handed to createGracefulShutdown
+// below (Fix 4 of the final whole-branch review, docs/decisions.md) so an ordinary, controlled
+// shutdown can actually abort and drain whatever it's tracking — createApp's own default would
+// build a SEPARATE instance server.ts has no handle on at all.
+const generationRegistry = createGenerationRegistry();
+
+const app = createApp({
+  env,
+  clock,
+  prisma,
+  generationRegistry,
+  ...(oidcStrategy !== undefined ? { oidcStrategy } : {}),
+});
 
 // Express 5's app.listen(port, callback) wraps `callback` with `once()` and
 // registers it as *both* the 'listening' handler and the 'error' handler
@@ -115,6 +129,7 @@ const { shutdown } = createGracefulShutdown({
   logger,
   timeoutMs: SHUTDOWN_TIMEOUT_MS,
   exit: (code: number) => process.exit(code),
+  generationRegistry,
 });
 
 process.on('SIGTERM', () => void shutdown('SIGTERM'));

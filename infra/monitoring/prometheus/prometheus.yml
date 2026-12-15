@@ -1,0 +1,84 @@
+# Prometheus config for the MONITORING host (a separate machine from the
+# app host — see docs/superpowers/specs/2026-12-15-blue-green-deploy-and-monitoring-design.md's
+# Phase 3). Reaches every app-host target over a WireGuard tunnel between
+# the two hosts (reusing intern.logenhelfer.de's already-documented
+# pattern — docs/wireguard-tunnel-setup.md in that repo — rather than
+# inventing a new mechanism).
+#
+# ONE-TIME SETUP: replace every "<APP_HOST_TUNNEL_IP>" below with the real
+# tunnel address of the app host, after setting up the WireGuard tunnel
+# itself (manual, human-run — never automated, same as host nginx). This
+# is edited once when this monitoring host is first set up, not on every
+# deploy, so a static placeholder requiring one deliberate edit is simpler
+# than templating a config that rarely changes.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+scrape_configs:
+  # api's own /metrics (build_info, active_generations, Node.js process
+  # metrics, HTTP request duration) — reached through edge's DEDICATED
+  # metrics listener (port 9091, bound to METRICS_LISTEN_IP on the app
+  # host — see infra/edge/default.conf.template), itself proxying to
+  # whichever blue/green slot is currently active.
+  - job_name: dgta-api
+    static_configs:
+      - targets: ["<APP_HOST_TUNNEL_IP>:9091"]
+    metrics_path: /metrics
+
+  # Host-level CPU/memory/disk — directly targets this project's stated
+  # "containers not updated properly" history by catching slow host
+  # degradation before it causes an outage.
+  - job_name: node
+    static_configs:
+      - targets: ["<APP_HOST_TUNNEL_IP>:9100"]
+
+  # Per-container resource usage AND restart counts — catches a
+  # silently crash-looping container, or an image that's weeks old and
+  # never got rebuilt.
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["<APP_HOST_TUNNEL_IP>:8081"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["<APP_HOST_TUNNEL_IP>:9187"]
+
+  # Synthetic external probe of the PUBLIC URL itself, independent of
+  # anything running on the app host — catches "host nginx is down", DNS,
+  # or certificate expiry, none of which an app-host-only exporter could
+  # ever see. blackbox-exporter runs ON the monitoring host itself (not
+  # reached over the tunnel) and originates the probe from here, over the
+  # real public internet, same as any real visitor would.
+  - job_name: blackbox-public-url
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      # Replace with the real public hostname once DNS/TLS are live for
+      # this environment.
+      - targets: ["https://dgta.example"]
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]

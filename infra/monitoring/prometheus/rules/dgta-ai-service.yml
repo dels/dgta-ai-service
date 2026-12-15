@@ -1,0 +1,108 @@
+groups:
+  - name: dgta-ai-service-deploy-health
+    rules:
+      # The direct, stated reason this monitoring host exists: a past
+      # history of containers silently not being updated/restarted
+      # properly. This group exists to make that impossible to miss.
+
+      - alert: StuckBlueGreenSlot
+        # A healthy deploy briefly runs BOTH blue and green api containers
+        # for seconds, not minutes — cadvisor's own per-container metric
+        # (labeled by container name) existing for both slots at once,
+        # sustained past a real cutover's duration, means the old slot
+        # never got retired (bin/deploy-remote's drain/retire step hung or
+        # was killed mid-way).
+        expr: count by (job) (count by (name) (container_last_seen{name=~".*-api-(blue|green)"})) > 1
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Both blue and green api slots have been running for over 10 minutes"
+          description: "A deploy's old slot was never retired — bin/deploy-remote may have hung, crashed, or been killed mid-deploy. Investigate on the app host: docker ps --filter name=api-."
+
+      - alert: ContainerImageStale
+        # A slot container whose own image was built more than 30 days ago
+        # and is STILL running suggests deploys have silently stopped
+        # happening at all (not a single stuck deploy, but none since).
+        # 30 days is a starting threshold — tune to this project's real
+        # deploy cadence once it has one.
+        expr: (time() - container_start_time_seconds{name=~".*-(api|web)-(blue|green)"}) > (86400 * 30)
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.name }} has been running unchanged for over 30 days"
+          description: "No deploy appears to have happened in the last 30 days. If this is expected (a deliberately quiet period), acknowledge; otherwise check why bin/deploy hasn't run."
+
+      - alert: BackupStale
+        # backup_last_success_timestamp_seconds is written by
+        # infra/backup.sh after every successful pg_dump, scraped via
+        # node_exporter's textfile collector (compose.monitoring-agents.yaml).
+        # This is a REAL alert, unlike compose.production.yaml's own
+        # Docker-internal healthcheck for the same freshness check — that
+        # one only shows up in `docker ps`, this one pages a human.
+        expr: (time() - backup_last_success_timestamp_seconds) > 86400 * 2
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No successful backup in over 48 hours"
+          description: "backup_last_success_timestamp_seconds is {{ $value | humanizeDuration }} old. Check the backup container's logs on the app host."
+
+      - alert: PublicSiteDown
+        expr: probe_success{job="blackbox-public-url"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The public site is unreachable from the monitoring host"
+          description: "blackbox-exporter's synthetic probe of the public URL has failed for 5+ minutes — this is independent of anything on the app host, so it also catches DNS/TLS/host-nginx failures."
+
+  - name: dgta-ai-service-host-health
+    rules:
+      - alert: HostDiskSpaceLow
+        expr: (node_filesystem_avail_bytes{mountpoint="/host/root"} / node_filesystem_size_bytes{mountpoint="/host/root"}) < 0.10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "App host disk space below 10%"
+          description: "{{ $value | humanizePercentage }} free on the app host's root filesystem."
+
+      - alert: HostMemoryPressure
+        expr: (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) < 0.10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "App host available memory below 10%"
+          description: "{{ $value | humanizePercentage }} memory available on the app host."
+
+  - name: dgta-ai-service-app-health
+    rules:
+      - alert: ApiHighServerErrorRate
+        expr: |
+          sum(rate(http_request_duration_seconds_count{job="dgta-api",status_code=~"5.."}[5m]))
+            /
+          sum(rate(http_request_duration_seconds_count{job="dgta-api"}[5m]))
+          > 0.05
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Over 5% of api requests are failing with 5xx"
+          description: "Sustained 5xx rate above 5% for 10+ minutes — check apps/api logs on the active slot."
+
+      - alert: ApiNoRevisionData
+        # api's own /metrics being unreachable from the monitoring host for
+        # an extended window is itself worth paging on — it means either
+        # the tunnel, edge's metrics listener, or every api slot is down,
+        # and this monitoring host can no longer see anything else about
+        # the app at all.
+        expr: up{job="dgta-api"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cannot scrape dgta-api's /metrics for 5+ minutes"
+          description: "Check the WireGuard tunnel, edge's metrics listener (port 9091), and whether any api/web slot is actually running."

@@ -102,12 +102,24 @@ BACKUP_CONTAINER=$(require_field BACKUP_CONTAINER_NAME)
 APP_PORT=$(require_field APP_PORT)
 APP_LISTEN_IP=$(field APP_LISTEN_IP "$ENV_FILE")
 APP_LISTEN_IP=${APP_LISTEN_IP:-127.0.0.1}
+# Space-separated filenames, relative to the repo root, layered on top of
+# compose.production.yaml via extra -f flags — e.g.
+# "compose.monitoring-agents.yaml" to add node_exporter/cadvisor/
+# postgres_exporter (Phase 3) to this environment. Most environments have
+# no COMPOSE_EXTRA_FILES key at all (optional, unlike the container-name
+# fields above), so this defaults to empty rather than being required.
+COMPOSE_EXTRA_FILES=$(field COMPOSE_EXTRA_FILES "$ENV_FILE")
 
 GIT_HASH=${GIT_HASH:-$(git rev-parse HEAD)}
 export GIT_HASH
 
 dc() {
-    docker compose -f compose.production.yaml --env-file "$ENV_FILE" -p "$COMPOSE_PROJECT" "$@"
+    extra_args=""
+    for extra_file in $COMPOSE_EXTRA_FILES; do
+        extra_args="$extra_args -f $extra_file"
+    done
+    # shellcheck disable=SC2086 # word-splitting extra_args is deliberate — each entry is one -f <file> pair.
+    docker compose -f compose.production.yaml $extra_args --env-file "$ENV_FILE" -p "$COMPOSE_PROJECT" "$@"
 }
 
 # extract_json_field <field-name> - reads a flat JSON string from stdin,

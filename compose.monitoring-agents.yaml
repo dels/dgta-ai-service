@@ -1,0 +1,127 @@
+# Optional layer on top of compose.production.yaml, adding exporters the
+# monitoring host (infra/monitoring/compose.yaml, on a SEPARATE host —
+# see Phase 3's design) scrapes over a WireGuard tunnel between the two
+# hosts. Enabled per-environment by setting COMPOSE_EXTRA_FILES in
+# .env.<env> to "compose.monitoring-agents.yaml" — see
+# bin/deploy-remote's own `dc()` helper and .env.prod.example.
+#
+# Every exporter here binds ONLY to METRICS_LISTEN_IP (the WireGuard tunnel
+# address on this host in a real deployment, 127.0.0.1 for local testing)
+# — never a publicly-reachable interface. These are NOT started/stopped by
+# an ordinary blue-green deploy (api/web are the only services that are) —
+# start them once by hand after adding this file to COMPOSE_EXTRA_FILES:
+#   docker compose -f compose.production.yaml -f compose.monitoring-agents.yaml \
+#     --env-file .env.<env> -p <project> up -d node-exporter cadvisor postgres-exporter
+name: ${COMPOSE_PROJECT:-dgta-ai-service}
+
+services:
+  node-exporter:
+    image: prom/node-exporter:v1.13.1
+    container_name: ${NODE_EXPORTER_CONTAINER_NAME:-dgta-ai-service-node-exporter}
+    restart: unless-stopped
+    # Host-level metrics (CPU/mem/disk) need the host's own /proc, /sys,
+    # and root filesystem — read-only, and explicitly excluded from this
+    # container's own overlay/tmpfs mounts via --path.rootfs so disk-usage
+    # numbers reflect the HOST, not this container's view of it.
+    pid: host
+    network_mode: host
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro
+      # Shared with compose.production.yaml's backup service (same host
+      # bind-mount path) — infra/backup.sh writes
+      # backup_last_success_timestamp_seconds.prom here after every
+      # successful backup; the textfile collector below picks it up on
+      # every scrape, turning backup freshness into a real alertable
+      # Prometheus metric instead of only a Docker-internal healthcheck.
+      - ./metrics-textfile:/textfile-collector:ro
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.sysfs=/host/sys"
+      - "--path.rootfs=/host/root"
+      - "--web.listen-address=${METRICS_LISTEN_IP:-127.0.0.1}:9100"
+      - "--collector.filesystem.mount-points-exclude=^/(dev|proc|sys|var/lib/docker/.+)($$|/)"
+      - "--collector.textfile.directory=/textfile-collector"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.3"
+          memory: 64M
+          pids: 20
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.55.1
+    container_name: ${CADVISOR_CONTAINER_NAME:-dgta-ai-service-cadvisor}
+    restart: unless-stopped
+    ports:
+      - "${METRICS_LISTEN_IP:-127.0.0.1}:8081:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      # Explicit, not just implied by the /var/run mount above: confirmed
+      # via real testing that cAdvisor needs this exact path to detect the
+      # Docker container factory at all ("Cannot connect to the Docker
+      # daemon" otherwise) — on a real Linux host /var/run/docker.sock is
+      # already a real file under /var/run, so this is redundant there, but
+      # explicit beats implicit for something this load-bearing. (On macOS
+      # Docker Desktop specifically, this path is a symlink OUTSIDE
+      # /var/run entirely, which breaks even with this mount — a
+      # testing-only quirk of that platform, not a concern for this
+      # project's real Linux deployment target.)
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    # Per-container resource AND restart-count metrics — this is what
+    # catches a container silently crash-looping or an image that's weeks
+    # old and never got rebuilt, directly targeting this project's stated
+    # "containers not updated properly" history.
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.3"
+          memory: 128M
+          pids: 50
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
+    container_name: ${POSTGRES_EXPORTER_CONTAINER_NAME:-dgta-ai-service-postgres-exporter}
+    restart: unless-stopped
+    ports:
+      - "${METRICS_LISTEN_IP:-127.0.0.1}:9187:9187"
+    environment:
+      DATA_SOURCE_URI: "postgres:5432/dgta_ai_service?sslmode=disable"
+      DATA_SOURCE_USER: dgta
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.<env>}
+    networks: [dgta-net]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "0.2"
+          memory: 64M
+          pids: 20
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

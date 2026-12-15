@@ -243,7 +243,15 @@ error pages for "edge itself is unreachable" (the one failure mode this app's ow
 cover). Applied by hand on the existing shared host, per that host's existing convention of never
 automating host nginx edits.
 
-## Phase 3 — Monitoring host
+## Phase 3 — Monitoring host — IMPLEMENTED, VERIFIED EXCEPT THE REAL CROSS-HOST TUNNEL
+
+See `docs/superpowers/plans/2026-12-15-phase-3-monitoring.md`'s "What is verified vs. not" for the
+full account: the entire scrape → alert-rule-evaluation → Alertmanager → Grafana pipeline was run
+for real against real Docker and confirmed working, catching real bugs along the way (two wrong
+image version pins — `prom-client` is deprecated, `cadvisor:v0.61.1` doesn't exist — and a Grafana
+volume-mount conflict). Not verified: cAdvisor's container-`name` label (macOS Docker Desktop
+sandbox limitation, not expected to recur on the real Linux deployment target, but not directly
+observed either) and the real cross-host WireGuard tunnel itself (no second host available).
 
 A separate host from the app host, per the brief. Connectivity from the monitoring host to the app
 host's exporters goes over a WireGuard tunnel, reusing

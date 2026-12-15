@@ -10,7 +10,7 @@
     "lint": "pnpm -r lint",
     "test": "pnpm -r test",
     "test:e2e": "pnpm --filter @dgta/web test:e2e",
-    "test:scripts": "bin/init-env.test.sh && bin/dev-up.test.sh && bin/run-tests.test.sh && bin/run-e2e.test.sh && bin/build-images.test.sh && bin/check-env-completeness"
+    "test:scripts": "bin/init-env.test.sh && bin/dev-up.test.sh && bin/run-tests.test.sh && bin/run-e2e.test.sh && bin/build-images.test.sh && bin/check-env-completeness && bin/check-monitoring-config"
   },
   "devDependencies": {
     "concurrently": "10.1.0",

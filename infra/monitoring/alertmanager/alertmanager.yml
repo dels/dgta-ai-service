@@ -1,0 +1,30 @@
+# Alertmanager config for the monitoring host.
+#
+# ONE-TIME SETUP: replace "<ALERT_RECEIVER_WEBHOOK_URL>" below with a real
+# webhook URL (Slack incoming webhook, PagerDuty, etc.) before starting
+# this stack for the first time. Alertmanager's own config file has no
+# environment-variable substitution, so — same as prometheus.yml's tunnel
+# IP placeholder — this is a static file requiring one deliberate edit per
+# monitoring host, not templated per deploy. Per this project's "never
+# replace a missing operational decision with an insecure default" rule,
+# there is deliberately no silently-inert fallback receiver here: leaving
+# the placeholder in place means alerts fire but are never delivered
+# anywhere, which `amtool check-config` (bin/check-monitoring-config)
+# cannot itself detect — check this manually before relying on it.
+route:
+  receiver: default
+  group_by: ["alertname"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: default
+      repeat_interval: 1h
+
+receivers:
+  - name: default
+    webhook_configs:
+      - url: "<ALERT_RECEIVER_WEBHOOK_URL>"
+        send_resolved: true

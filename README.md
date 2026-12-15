@@ -140,3 +140,36 @@ See `docs/superpowers/plans/2026-12-15-phase-2-blue-green-deploy.md` for the ful
 every gotcha found while building this, and exactly what has been executed and verified (the
 blue-green mechanism itself, end-to-end) versus what hasn't (`bin/deploy`'s SSH half — no real
 remote host was available to test against).
+
+## Monitoring
+
+`infra/monitoring/` is a standalone Prometheus/Alertmanager/Grafana/blackbox-exporter stack,
+meant to run on a **separate host** from the app host, reached over a WireGuard tunnel (same
+pattern as intern.logenhelfer.de's documented tunnel setup):
+
+```sh
+cd infra/monitoring
+cp .env.monitoring.example .env.monitoring   # fill in every value
+# Also edit (one-time, by hand — see each file's own comment):
+#   prometheus/prometheus.yml      — replace every <APP_HOST_TUNNEL_IP>
+#   alertmanager/alertmanager.yml  — replace <ALERT_RECEIVER_WEBHOOK_URL>
+docker compose --env-file .env.monitoring up -d
+```
+
+`compose.monitoring-agents.yaml` (repo root) adds the app-host-side exporters
+(node_exporter/cadvisor/postgres_exporter) this stack scrapes — enable it per environment by
+adding `COMPOSE_EXTRA_FILES=compose.monitoring-agents.yaml` to that environment's `.env.<env>`,
+then start them once by hand (they're not part of the ordinary blue-green deploy):
+
+```sh
+docker compose -f compose.production.yaml -f compose.monitoring-agents.yaml \
+  --env-file .env.<env> -p <project> up -d node-exporter cadvisor postgres-exporter
+```
+
+`bin/check-monitoring-config` (part of `pnpm test:scripts`) validates every config file here with
+the real tools (`promtool`, `amtool`, `docker compose config`).
+
+See `docs/superpowers/plans/2026-12-15-phase-3-monitoring.md` for the full design, every real bug
+found while building this (two wrong image version pins, a Grafana mount conflict), and exactly
+what was verified end-to-end versus what couldn't be (cAdvisor's container-name labeling on this
+sandbox, and the real cross-host tunnel — no second host was available to test against).

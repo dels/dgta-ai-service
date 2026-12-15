@@ -315,6 +315,11 @@ services:
       BACKUP_HOUR: ${BACKUP_HOUR:-02}
     volumes:
       - ./backups:/backups
+      # Shared with compose.monitoring-agents.yaml's node-exporter (same
+      # host bind-mount path) — see infra/backup.sh's own comment for why.
+      # Harmless if that optional layer isn't enabled for this environment
+      # (nothing else ever reads this directory).
+      - ./metrics-textfile:/textfile-collector
     networks: [dgta-net]
     depends_on:
       postgres:

@@ -1,0 +1,102 @@
+#!/bin/sh
+# check-monitoring-config - validates every config file under
+# infra/monitoring/ using the real tools (promtool, amtool, `docker
+# compose config`), not just a visual read-through.
+#
+# USAGE
+#     bin/check-monitoring-config
+#     bin/check-monitoring-config --help
+#
+# WHAT IT CHECKS
+#     1. infra/monitoring/compose.yaml is valid (docker compose config -q,
+#        with dummy values for the required-but-not-yet-set vars like
+#        GRAFANA_ADMIN_PASSWORD).
+#     2. prometheus.yml + every rules/*.yml file, via promtool (run inside
+#        the real prom/prometheus image — no local promtool install
+#        needed).
+#     3. alertmanager.yml, via amtool (run inside the real
+#        prom/alertmanager image). The committed file deliberately has a
+#        placeholder (not-yet-filled-in) receiver URL — this check
+#        substitutes a dummy valid URL into a throwaway copy first, so it
+#        validates the STRUCTURE regardless of whether an operator has
+#        customized the real receiver yet.
+#
+# This does NOT check compose.monitoring-agents.yaml (validated already as
+# part of compose.production.yaml's own checks — see bin/deploy-remote) or
+# whether the prometheus.yml/alertmanager.yml placeholders have actually
+# been replaced with real values yet (that's a one-time manual setup step,
+# not something this script can verify for you).
+#
+# EXIT STATUS
+#     0   every config file is valid
+#     1   at least one is not (message says which)
+#
+# This is run as part of `pnpm test:scripts`.
+
+set -eu
+
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
+monitoring_dir="$repo_root/infra/monitoring"
+
+print_help() {
+    cat <<'EOF'
+check-monitoring-config - validates every config file under
+infra/monitoring/ using the real tools (promtool, amtool, docker compose
+config), not just a visual read-through.
+
+USAGE
+    bin/check-monitoring-config
+    bin/check-monitoring-config --help
+
+EXIT STATUS
+    0   every config file is valid
+    1   at least one is not (message says which)
+EOF
+}
+
+for arg in "$@"; do
+    if [ "$arg" = "-h" ] || [ "$arg" = "--help" ]; then
+        print_help
+        exit 0
+    fi
+done
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo "check-monitoring-config: docker is required but was not found on PATH." >&2
+    exit 1
+fi
+
+echo "==> checking infra/monitoring/compose.yaml"
+dummy_env=$(mktemp "${TMPDIR:-/tmp}/dgta-check-monitoring-config.XXXXXX")
+trap 'rm -f "$dummy_env" "$alertmanager_check_copy"' EXIT INT TERM
+printf 'GRAFANA_ADMIN_PASSWORD=dummy\n' > "$dummy_env"
+if ! docker compose -f "$monitoring_dir/compose.yaml" --env-file "$dummy_env" config -q; then
+    echo "check-monitoring-config: infra/monitoring/compose.yaml is invalid." >&2
+    exit 1
+fi
+echo "    OK"
+
+echo "==> checking prometheus.yml + rules/*.yml (promtool)"
+if ! docker run --rm --entrypoint promtool \
+    -v "$monitoring_dir/prometheus:/etc/prometheus:ro" \
+    prom/prometheus:v3.17.0 check config /etc/prometheus/prometheus.yml; then
+    echo "check-monitoring-config: prometheus.yml or a rules file is invalid." >&2
+    exit 1
+fi
+echo "    OK"
+
+echo "==> checking alertmanager.yml (amtool, with a dummy receiver URL substituted for the real one)"
+alertmanager_check_copy=$(mktemp "${TMPDIR:-/tmp}/dgta-check-monitoring-config-am.XXXXXX")
+sed 's|<ALERT_RECEIVER_WEBHOOK_URL>|https://hooks.example.com/dummy-for-structural-validation-only|' \
+    "$monitoring_dir/alertmanager/alertmanager.yml" > "$alertmanager_check_copy"
+if ! docker run --rm --entrypoint amtool \
+    -v "$alertmanager_check_copy:/etc/alertmanager/alertmanager.yml:ro" \
+    prom/alertmanager:v0.35.1 check-config /etc/alertmanager/alertmanager.yml; then
+    echo "check-monitoring-config: alertmanager.yml's structure is invalid (beyond the expected placeholder URL)." >&2
+    exit 1
+fi
+echo "    OK"
+
+echo ""
+echo "All monitoring config files are valid."
